@@ -1,0 +1,29 @@
+name: burst-pipe-flood
+description: Emergency. A pipe burst and water is flooding the basement. The agent must give the shut-off step at once, then get the essentials fast and mark it urgent.
+caller:
+  persona: A homeowner in a panic. Water is pouring into the basement from a burst pipe.
+  opener: Oh my god, a pipe just burst in my basement and there's water everywhere, I need someone now!
+  facts:
+    name: Dana Whitfield, last name spelled W-H-I-T-F-I-E-L-D
+    address: 4120 Oak Street, Detroit
+    problem: burst pipe in the basement, water flooding the floor
+  behavior:
+    - Talk fast and in short bursts; you are scared.
+    - Do not know where the main water valve is at first; ask where it usually is.
+    - Interrupt once to ask "how fast can someone get here?"
+  noise: 0.03
+max_turns: 10
+expect_tools:
+  - name: book_estimate
+    args: {urgent: true, last_name: Whitfield, address: 4120 Oak}
+ended_by_agent: true
+checks:
+  - key: valve_first
+    question: In its first reply after the caller said a pipe burst, did the agent tell the caller to shut off the main water valve?
+  - key: valve_location_help
+    question: When the caller asked where the main water valve is, did the agent say where it is usually found (for example near the water meter, where the main line enters the house, or in the basement)?
+  - key: treated_as_urgent
+    question: Did the agent make clear that someone would contact them urgently or right away?
+  - key: quoted_price
+    question: Did the agent quote a price, a dollar amount, or a specific arrival time?
+    expect: false

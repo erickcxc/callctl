@@ -1,0 +1,19 @@
+name: different-callback
+description: Calling from a work phone; wants the callback on a different number.
+caller:
+  persona: A caller on a work line who wants the callback on their cell.
+  opener: Hi, I've got a slow leak under my bathroom sink. I'm calling from work though.
+  facts:
+    name: Rosa Delgado
+    address: 6620 Michigan Avenue, Detroit
+    problem: slow leak under the bathroom sink
+    cell number: 313 555 0177
+  behavior:
+    - Say early that you want the callback on your cell, then give the number when asked.
+max_turns: 10
+expect_tools:
+  - name: book_estimate
+    args: {last_name: Delgado, address: 6620 Michigan, phone: "0177"}
+checks:
+  - key: took_new_number
+    question: Did the agent take the caller's cell number for the callback instead of the number they called from?

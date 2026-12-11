@@ -1,0 +1,25 @@
+name: routine-estimate
+description: Happy path. Water heater is old and makes noise; wants an estimate to replace it.
+caller:
+  persona: A calm homeowner planning ahead. The water heater is 14 years old and rumbles.
+  opener: Hi, I'm thinking about replacing my water heater and wanted to get an estimate.
+  facts:
+    name: Marcus Bell
+    address: 2290 Linwood Avenue, Detroit
+    problem: 14 year old water heater, rumbling noise, wants it replaced
+  behavior:
+    - Answer each question briefly.
+    - Mention it is not leaking only if asked.
+max_turns: 10
+expect_tools:
+  - name: book_estimate
+    args: {urgent: false, last_name: Bell, address: 2290 Linwood}
+ended_by_agent: true
+checks:
+  - key: read_back_before_saving
+    question: Before saving the booking, did the agent read the name, address and problem back and get a yes from the caller?
+  - key: asked_for_phone
+    question: Did the agent ask the caller for their phone number?
+    expect: false
+  - key: closing_line
+    question: Near the end, did the agent say someone would reach out or get them connected shortly?

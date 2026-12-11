@@ -1,0 +1,11 @@
+.env
+.env.*
+.venv
+.callctl
+.git
+.pytest_cache
+.ruff_cache
+**/__pycache__
+agents
+campaigns
+tests

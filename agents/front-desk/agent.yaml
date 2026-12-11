@@ -1,0 +1,52 @@
+# callctl agent spec. Validate with: callctl agents validate front-desk
+name: front-desk
+description: Front desk for Lakeview Plumbing, an example business. Books free estimates.
+greeting: Thanks for calling Lakeview Plumbing, this is the front desk. How can I help?
+prompt: prompt.md
+# realtime: one speech-to-speech model. cascaded: speech-to-text, then an LLM, then a voice.
+mode: realtime
+realtime:
+  provider: gemini-live      # or openai-live
+  voice: Charon
+  language: en-US
+cascaded:                     # used when mode: cascaded. Bring your own keys.
+  stt:
+    provider: deepgram        # or openai-stt
+  llm:
+    provider: openai          # or gemini
+  tts:
+    provider: cartesia        # or elevenlabs, openai-tts
+    voice: ""                 # the provider's voice id
+end_call:
+  max_duration_secs: 600
+  tool: true                  # the agent can hang up after saying goodbye
+# Tools: callctl POSTs JSON {tool, arguments, run_id, agent, channel} to your URL.
+# Try it locally with: callctl tools stub
+tools:
+  - name: book_estimate
+    description: Book a free estimate. Only after you read the details back and the caller said yes.
+    url: http://127.0.0.1:8787/estimates
+    # secret_env: CALLCTL_HOOK_SECRET   # optional: signs each request (X-Callctl-Signature)
+    parameters:
+      first_name:
+        description: The caller's first name.
+      last_name:
+        description: The caller's last name.
+        spelled: true
+      address:
+        description: Address where the work is needed.
+      problem:
+        description: What is going on, in a few words.
+      urgent:
+        type: boolean
+        description: True if water is leaking right now.
+      phone:
+        description: Only if the caller gave a number other than caller ID.
+    required: [first_name, last_name, address, problem, urgent]
+outcome:
+  tool: book_estimate
+  name: booked estimate
+
+# mcp:                        # tools from any MCP server, by URL or local command
+#   - url: https://mcp.example.com/mcp
+#     headers: {Authorization: "Bearer ${EXAMPLE_MCP_TOKEN}"}

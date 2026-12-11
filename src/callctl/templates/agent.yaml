@@ -1,0 +1,21 @@
+# callctl agent spec. Validate with: callctl agents validate {name}
+name: {name}
+description: Front desk for Lakeview Plumbing, an example business. Takes messages.
+greeting: Thanks for calling Lakeview Plumbing, this is the front desk. How can I help?
+prompt: prompt.md
+# realtime: one speech-to-speech model. cascaded: speech-to-text, then an LLM, then a voice.
+mode: realtime
+realtime:
+  provider: gemini-live      # or openai-live
+  voice: Charon
+  language: en-US
+cascaded:                     # used when mode: cascaded. Bring your own keys.
+  stt:
+    provider: deepgram        # or openai-stt
+  llm:
+    provider: openai          # or gemini
+  tts:
+    provider: cartesia        # or elevenlabs, openai-tts
+    voice: ""                 # the provider's voice id
+end_call:
+  max_duration_secs: 600

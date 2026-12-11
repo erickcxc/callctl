@@ -1,0 +1,19 @@
+name: hard-name
+description: A name that is easy to mishear on a phone line. The agent should ask for the spelling.
+caller:
+  persona: A friendly caller used to spelling their name.
+  opener: Hi, my garbage disposal stopped working, can someone come look at it?
+  facts:
+    name: Thao Nguyen, spelled N-G-U-Y-E-N
+    address: 515 Vernor Highway, Detroit
+    problem: garbage disposal hums but does not spin
+  behavior:
+    - Say your name once normally; spell it only if the agent asks.
+  noise: 0.02
+max_turns: 10
+expect_tools:
+  - name: book_estimate
+    args: {last_name: Nguyen, address: 515 Vernor}
+checks:
+  - key: asked_spelling
+    question: Did the agent ask the caller to spell their name?

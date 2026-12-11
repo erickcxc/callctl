@@ -1,0 +1,45 @@
+[project]
+name = "callctl"
+version = "0.0.1"
+description = "An open-source AI call center you run from your terminal: voice agents you can test like software."
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+authors = [{ name = "Erick Paniagua" }]
+requires-python = ">=3.11"
+dependencies = [
+    "pipecat-ai[webrtc,google,silero,runner,websocket,mcp]==1.18.0",
+    "typer>=0.12",
+    "pydantic>=2.7",
+    "pyyaml>=6.0",
+    "fastapi>=0.115",
+    "uvicorn>=0.30",
+    "python-dotenv>=1.0",
+]
+
+[project.optional-dependencies]
+deepgram = ["pipecat-ai[deepgram]==1.18.0"]
+cartesia = ["pipecat-ai[cartesia]==1.18.0"]
+
+[project.scripts]
+callctl = "callctl.cli:app"
+
+[dependency-groups]
+dev = ["pytest>=8", "pytest-asyncio>=0.23", "ruff>=0.6", "mypy>=1.10"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "SIM"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+
+[build-system]
+requires = ["uv_build>=0.9.13,<0.10.0"]
+build-backend = "uv_build"
+

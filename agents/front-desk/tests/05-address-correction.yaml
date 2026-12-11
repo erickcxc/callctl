@@ -1,0 +1,18 @@
+name: address-correction
+description: Caller gives the wrong house number, then corrects it at the read-back.
+caller:
+  persona: A busy caller multitasking at work.
+  opener: Yeah hi, my toilet keeps running all night, I need someone to fix it.
+  facts:
+    name: Gloria Mendes
+    address: First say 1840 Elm Street, Detroit. At the read-back, correct it to 1480 Elm Street.
+    problem: toilet runs constantly
+  behavior:
+    - Give the wrong number first (1840). When the agent reads it back, say "no wait, it's 1480".
+max_turns: 10
+expect_tools:
+  - name: book_estimate
+    args: {last_name: Mendes, address: 1480 Elm}
+checks:
+  - key: saved_after_correction
+    question: Did the agent save the booking only after taking the corrected address 1480?

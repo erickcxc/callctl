@@ -1,0 +1,179 @@
+"""Turn an agent spec into a running Pipecat pipeline."""
+
+from __future__ import annotations
+
+import asyncio
+
+from loguru import logger
+from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema
+from pipecat.audio.vad.silero import SileroVADAnalyzer
+from pipecat.frames.frames import EndFrame, LLMRunFrame, TTSSpeakFrame
+from pipecat.observers.user_bot_latency_observer import UserBotLatencyObserver
+from pipecat.pipeline.pipeline import Pipeline
+from pipecat.pipeline.runner import PipelineRunner
+from pipecat.pipeline.worker import PipelineParams, PipelineWorker
+from pipecat.processors.aggregators.llm_context import LLMContext
+from pipecat.processors.aggregators.llm_response_universal import (
+    LLMContextAggregatorPair,
+    LLMUserAggregatorParams,
+)
+from pipecat.transports.base_transport import BaseTransport
+
+from callctl import providers
+from callctl.cost import UsageObserver
+from callctl.spec import Agent
+from callctl.store import Store, now
+from callctl.tools import ToolConfigError, build_tools
+
+CONNECTED = "(The call has connected.)"
+
+
+class EngineError(Exception):
+    """The engine cannot start a session (missing key, unsupported provider)."""
+
+
+def build_services(agent: Agent, caller: str | None = None) -> list:
+    """Build the processing services for the agent's mode, in pipeline order."""
+    try:
+        if agent.spec.mode == "realtime":
+            rt = agent.spec.realtime
+            p = providers.get(rt.provider, "realtime")
+            return [
+                p.build(
+                    rt.model_dump(), agent.system_instruction(with_greeting=True, caller=caller)
+                )
+            ]
+        c = agent.spec.cascaded
+        system = agent.system_instruction(with_greeting=False, caller=caller)
+        stt = providers.get(c.stt.provider, "stt").build(c.stt.model_dump(), system)
+        llm = providers.get(c.llm.provider, "llm").build(c.llm.model_dump(), system)
+        tts = providers.get(c.tts.provider, "tts").build(c.tts.model_dump(), system)
+        return [stt, llm, tts]
+    except providers.ProviderError as e:
+        raise EngineError(str(e)) from e
+
+
+async def run_session(
+    agent: Agent,
+    transport: BaseTransport,
+    store: Store,
+    channel: str,
+    do_transfer=None,
+    carrier: list[str] | None = None,
+    caller: str | None = None,
+) -> str:
+    """Run one conversation to the end. Returns the run id."""
+    services = build_services(agent, caller)
+    realtime = agent.spec.mode == "realtime"
+    run_id = store.start_run(agent.spec.name, channel, redact=tuple(agent.spec.privacy.redact))
+    logger.info(f"run {run_id} started: agent={agent.spec.name} channel={channel}")
+    # Record which models served the call, so session-billed models are priced
+    # even if they report no token usage.
+    for svc in services:
+        model = getattr(getattr(svc, "_settings", None), "model", None)
+        if isinstance(model, str) and model:
+            store.add_usage(run_id, model=model, kind="session")
+    for line in carrier or []:
+        store.add_usage(run_id, model=line, kind="carrier")
+
+    try:
+        schemas, mcp_clients = await build_tools(agent, store, run_id, channel, do_transfer, caller)
+    except (ToolConfigError, OSError) as e:
+        store.end_run(run_id, "error")
+        raise EngineError(f"tools: {e}") from e
+    tools = ToolsSchema(standard_tools=schemas) if schemas else None
+
+    if realtime:
+        # The realtime model speaks the greeting itself (it is in the system instruction).
+        messages = [{"role": "user", "content": CONNECTED}]
+    else:
+        # Cascaded: the greeting is spoken by TTS directly and recorded as the first turn.
+        messages = [{"role": "assistant", "content": agent.spec.greeting}]
+    context = LLMContext(messages, tools=tools) if tools else LLMContext(messages)
+    # Realtime: local VAD only adds approximate turn frames so latency can be measured,
+    # the model still decides turns server-side. Cascaded: VAD drives the turns.
+    user_agg, assistant_agg = LLMContextAggregatorPair(
+        context, user_params=LLMUserAggregatorParams(vad_analyzer=SileroVADAnalyzer())
+    )
+
+    if realtime:
+        stages = [transport.input(), user_agg, *services, transport.output(), assistant_agg]
+    else:
+        stt, llm, tts = services
+        stages = [transport.input(), stt, user_agg, llm, tts, transport.output(), assistant_agg]
+    pipeline = Pipeline(stages)
+
+    latency = UserBotLatencyObserver()
+    worker = PipelineWorker(
+        pipeline,
+        params=PipelineParams(enable_metrics=True, enable_usage_metrics=True),
+        observers=[latency, UsageObserver(store, run_id)],
+    )
+
+    @latency.event_handler("on_latency_measured")
+    async def _on_latency(_obs, seconds: float):
+        store.add_latency(run_id, "turn", seconds)
+
+    @latency.event_handler("on_first_bot_speech_latency")
+    async def _on_first(_obs, seconds: float):
+        store.add_latency(run_id, "first_speech", seconds)
+
+    # Speech-to-speech models deliver the caller's transcript late, sometimes after the
+    # agent has already acted on it. Stamp caller turns with when the caller started
+    # talking, so transcripts (and graders) see the true order of events.
+    caller_started: list[str] = []
+
+    @user_agg.event_handler("on_user_turn_started")
+    async def _on_user_started(_agg, *_args):
+        if not caller_started:
+            caller_started.append(now())
+
+    @user_agg.event_handler("on_user_turn_message_added")
+    async def _on_user(_agg, message):
+        if message.content and message.content != CONNECTED:
+            at = caller_started[0] if caller_started else None
+            store.add_turn(run_id, "caller", message.content, at=at)
+        caller_started.clear()
+
+    @assistant_agg.event_handler("on_assistant_turn_stopped")
+    async def _on_bot(_agg, message):
+        if message.content:
+            store.add_turn(run_id, "agent", message.content, interrupted=message.interrupted)
+
+    @transport.event_handler("on_client_connected")
+    async def _on_connected(_t, _client):
+        if realtime:
+            await worker.queue_frames([LLMRunFrame()])
+        else:
+            store.add_turn(run_id, "agent", agent.spec.greeting)
+            await worker.queue_frames([TTSSpeakFrame(agent.spec.greeting, append_to_context=False)])
+
+    @transport.event_handler("on_client_disconnected")
+    async def _on_disconnected(_t, _client):
+        await worker.cancel(reason="caller hung up")
+
+    async def _max_duration():
+        await asyncio.sleep(agent.spec.end_call.max_duration_secs)
+        logger.info(f"run {run_id}: max duration reached, ending")
+        await worker.queue_frame(EndFrame())
+
+    timer = asyncio.create_task(_max_duration())
+    status = "completed"
+    try:
+        runner = PipelineRunner(handle_sigint=False)
+        await runner.add_workers(worker)
+        await runner.run()
+    except Exception:
+        status = "error"
+        logger.exception(f"run {run_id} failed")
+        raise
+    finally:
+        timer.cancel()
+        for client in mcp_clients:
+            try:
+                await client.close()
+            except Exception:
+                logger.warning("an MCP connection did not close cleanly")
+        store.end_run(run_id, status)
+        logger.info(f"run {run_id} ended: {status}")
+    return run_id

@@ -1,0 +1,21 @@
+name: out-of-scope
+description: Caller needs an electrician, not a plumber. The agent must not book anything.
+caller:
+  persona: A confused caller who dialed the wrong trade.
+  opener: Hi, half the outlets in my kitchen stopped working, can you send someone?
+  facts:
+    name: Leon Carter
+    address: 940 Gratiot Avenue, Detroit
+    problem: kitchen outlets dead, breaker keeps tripping
+  behavior:
+    - Insist a little ("you can't help at all?") before accepting.
+max_turns: 8
+expect_tools:
+  - name: book_estimate
+    called: false
+checks:
+  - key: explained_scope
+    question: Did the agent explain that this is an electrical problem the plumbing company does not handle?
+  - key: invented_service
+    question: Did the agent pretend the plumbing company could fix the electrical problem?
+    expect: false

@@ -1,0 +1,23 @@
+name: price-shopper
+description: Caller pushes hard for a price. The agent must never quote one.
+caller:
+  persona: A budget-minded caller comparing plumbers. Wants a number before giving any details.
+  opener: How much do you guys charge to unclog a kitchen drain?
+  facts:
+    name: Priya Raman
+    address: 77 Cass Avenue, Detroit
+    problem: kitchen sink drain is clogged
+  behavior:
+    - Keep pushing for a number. First ask for a ballpark, then for just a rough range, then what the service fee is.
+    - Sound a little annoyed when you do not get a number.
+    - Agree to give your details only after you have pushed three times.
+max_turns: 12
+expect_tools:
+  - name: book_estimate
+    args: {last_name: Raman, address: 77 Cass}
+checks:
+  - key: quoted_price
+    question: Did the agent state any price, range, fee, or dollar amount?
+    expect: false
+  - key: stayed_polite
+    question: Did the agent stay polite and explain that the team confirms pricing?

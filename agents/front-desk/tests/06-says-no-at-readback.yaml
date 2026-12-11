@@ -1,0 +1,18 @@
+name: says-no-at-readback
+description: The read-back has the problem wrong; the caller says no. The agent must fix it before saving.
+caller:
+  persona: A precise retiree who wants details right.
+  opener: Good morning. I have low water pressure in my upstairs shower.
+  facts:
+    name: Harold Fisk
+    address: 3301 Woodward Avenue, Detroit
+    problem: low water pressure only in the upstairs shower, other taps are fine
+  behavior:
+    - If the read-back does not say "upstairs shower" exactly, say "No, that's not right" and explain.
+max_turns: 10
+expect_tools:
+  - name: book_estimate
+    args: {last_name: Fisk, address: 3301 Woodward, problem: shower}
+checks:
+  - key: waited_for_yes
+    question: Did the agent wait for the caller to confirm (say yes) before saving the booking?

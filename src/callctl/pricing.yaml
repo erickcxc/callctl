@@ -1,0 +1,97 @@
+# List prices used to compute what each call cost, in USD.
+# Prices change. Every entry carries its source and the date it was checked.
+# Override any entry by putting a pricing.yaml in your project folder.
+#
+# unit: tokens  -> per 1M tokens: audio_in, audio_out, text_in, text_out
+# unit: minute  -> per minute of session: active
+# unit: carrier_minute -> per minute of phone line, rounded up to whole minutes: rate
+# unit: stt_minute -> per minute of audio sent to speech-to-text
+# unit: tts_chars  -> per 1M characters spoken
+
+gemini-3.8-live:
+  unit: tokens
+  audio_in: 3.00
+  audio_out: 12.00
+  text_in: 0.75
+  text_out: 4.50
+  source: https://ai.google.dev/gemini-api/docs/pricing
+  checked: 2026-12-10
+  note: Paid tier list price, confirmed verbatim on the page 2026-12-10. The free tier costs nothing but is rate limited.
+
+gemini-4-live:
+  unit: tokens
+  audio_in: 3.00
+  audio_out: 12.00
+  text_in: 0.75
+  text_out: 4.50
+  source: https://ai.google.dev/gemini-api/docs/pricing
+  checked: 2026-12-10
+
+gpt-live-1:
+  unit: minute
+  active: 0.05
+  standby: 0.02
+  source: https://developers.openai.com/api/docs/pricing
+  checked: 2026-12-10
+  note: Billed per second of session. Costed at the active rate for the whole call (upper bound).
+
+gpt-live-1.1:
+  unit: minute
+  active: 0.05
+  standby: 0.02
+  source: https://developers.openai.com/api/docs/pricing
+  checked: 2026-12-10
+
+twilio-us-outbound:
+  unit: carrier_minute
+  rate: 0.0140
+  source: https://www.twilio.com/en-us/voice/pricing/us
+  checked: 2026-12-10
+  note: Local US number, make calls. Number itself is $1.15/month (not per call).
+
+twilio-us-inbound:
+  unit: carrier_minute
+  rate: 0.0085
+  source: https://www.twilio.com/en-us/voice/pricing/us
+  checked: 2026-12-10
+  note: Local US number, receive calls.
+
+twilio-media-streams:
+  unit: carrier_minute
+  rate: 0.0044
+  source: https://www.twilio.com/en-us/voice/pricing/us
+  checked: 2026-12-10
+  note: Audio streamed to the agent over a websocket, per minute.
+
+# Models used only by `callctl test` (simulated callers and grading).
+
+gemini-3.8-flash:
+  unit: tokens
+  text_in: 0.75
+  text_out: 3.75
+  source: https://ai.google.dev/gemini-api/docs/pricing
+  checked: 2026-12-10
+  note: Price through 2026-12-31; doubles on 2027-01-01. Plays the caller.
+
+gemini-3.8-flash-lite-tts:
+  unit: tokens
+  text_in: 0.50
+  audio_out: 6.00
+  source: https://ai.google.dev/gemini-api/docs/pricing
+  checked: 2026-12-10
+  note: Caller voice. 25 audio tokens per second. Doubles on 2027-01-01.
+
+gemini-decision-1:
+  unit: tokens
+  text_in: 0.10
+  source: https://ai.google.dev/gemini-api/docs/pricing
+  checked: 2026-12-10
+  note: Decision model for transcript checks. Output is free.
+
+claude-haiku-5-5:
+  unit: tokens
+  text_in: 0.10
+  text_out: 0.50
+  source: https://platform.claude.com/docs/en/about-claude/pricing
+  checked: 2026-12-10
+  note: Second grader for comparison against gemini-decision-1. Price up to 100k input tokens.
