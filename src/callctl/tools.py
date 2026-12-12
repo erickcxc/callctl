@@ -22,6 +22,7 @@ from pipecat.frames.frames import EndWorkerFrame, FunctionCallResultProperties
 from pipecat.processors.frame_processor import FrameDirection
 from pipecat.services.llm_service import FunctionCallParams
 
+from callctl.privacy import redact
 from callctl.spec import Agent, McpServerSpec, WebhookToolSpec
 from callctl.store import Store
 
@@ -195,7 +196,7 @@ def end_call_schema(
             await params.result_callback(result)
             return
         record("end_call", args, {"ok": True}, True, 0.0)
-        logger.info(f"agent ended the call: {args.get('reason', '')}")
+        logger.info(f"agent ended the call: {redact(str(args.get('reason', '')))}")
         # No reply after this: the goodbye was already said. End the worker
         # gracefully, so audio already queued finishes playing.
         await params.result_callback(

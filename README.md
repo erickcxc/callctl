@@ -62,7 +62,7 @@ flowchart LR
 | [Testing](docs/testing.md) | Simulated callers: a panicked caller, a price shopper, a hard-to-spell name and more, graded in code and by a decision model, with a trace of every call; feature flags to roll out a change side by side |
 | [Cost](docs/cost.md) | Every call priced from real usage: per hour, minute, second and outcome |
 | [Campaigns](docs/campaigns.md) | Calling hours in each contact's time zone, shared do-not-call, retries, a spend cap, resumable |
-| [Privacy](docs/privacy.md) | Card numbers and SSNs never stored; purges that actually erase |
+| [Privacy](docs/privacy.md) | Card numbers and SSNs redacted before the write; purges that overwrite, crashed calls included |
 | [Deploy](docs/deploy.md) | Non-root Docker image, built and run in CI |
 
 Security controls and reporting: [SECURITY.md](SECURITY.md).
