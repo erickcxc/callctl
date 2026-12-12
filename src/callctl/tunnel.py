@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import shutil
+import socket
 import subprocess
 import threading
 import time
@@ -110,8 +111,18 @@ class CloudflaredTunnel:
                 self.proc.kill()
 
 
+def _in_use(port: int) -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.settimeout(0.5)
+        return s.connect_ex(("127.0.0.1", port)) == 0
+
+
 def open_tunnel(port: int):
     """cloudflared if installed (free, no account), else ngrok."""
+    if _in_use(port):
+        # Something else, say a local `agents talk` with open browser calls, already
+        # answers on this port: a public tunnel would expose it.
+        raise TunnelError(f"port {port} is already in use; stop that server or pass --port")
     if shutil.which("cloudflared"):
         return CloudflaredTunnel(port)
     if shutil.which("ngrok"):

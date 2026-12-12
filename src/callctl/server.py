@@ -1,4 +1,5 @@
-"""Local engine server: browser calls over WebRTC, with a prebuilt client page."""
+"""Engine server: phone calls over Twilio, and browser calls over WebRTC with a prebuilt
+client page. Browser calls are on by default only when nothing is public."""
 
 from __future__ import annotations
 
@@ -24,6 +25,8 @@ from callctl.engine import run_session
 from callctl.spec import Agent
 from callctl.store import Store
 
+LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
+
 
 def create_app(
     agent: Agent,
@@ -32,8 +35,13 @@ def create_app(
     on_call_end=None,
     sim: bool = False,
     on_call_status=None,
+    browser: bool | None = None,
 ) -> FastAPI:
-    """Browser calls always; phone calls only when public_url is set (Twilio needs it).
+    """Phone calls only when public_url is set (Twilio needs it). Browser calls by default
+    only without one: the browser routes have no login, so on a public URL anyone who finds
+    it could talk to the agent, run its tools and spend on its models. Pass browser=True
+    to serve them anyway. Without public_url they answer only requests addressed to
+    localhost, so a tunnel or proxy someone points at the port gets nothing.
 
     on_call_end(run_id, call_sid) fires when a phone session ends.
     on_call_status(call_sid, status) fires on Twilio's final status callback, which is the
@@ -70,58 +78,85 @@ def create_app(
             request=request, webrtc_connection_callback=on_connection
         )
 
-    @app.get("/", include_in_schema=False)
-    async def root():
-        return RedirectResponse(url="/client/")
-
     @app.get("/health")
     async def health():
         return {"ok": True, "agent": agent.spec.name}
 
-    @app.get("/status")
-    async def status():
-        # The prebuilt client reads this to pick a transport.
-        return {"status": "ready", "transports": ["webrtc"]}
+    local_only = browser is None and public_url is None
+    if browser is None:
+        browser = public_url is None
+    if local_only:
 
-    @app.post("/start")
-    async def start(_request: Request):
-        session_id = str(uuid.uuid4())
-        sessions.add(session_id)
-        return {"sessionId": session_id}
+        @app.middleware("http")
+        async def localhost_only(request: Request, call_next):
+            # A tunnel or reverse proxy forwards its own public Host; a local browser sends
+            # localhost. Health checks stay open.
+            host = (request.headers.get("host") or "").rsplit(":", 1)[0].strip("[]").lower()
+            if request.url.path != "/health" and host not in LOCAL_HOSTS:
+                return Response(status_code=404)
+            return await call_next(request)
 
-    @app.post("/api/offer")
-    async def offer(request: SmallWebRTCRequest, background: BackgroundTasks):
-        return await _offer(request, background)
+    if not browser:
 
-    @app.patch("/api/offer")
-    async def patch(request: SmallWebRTCPatchRequest):
-        await handler.handle_patch_request(request)
-        return {"status": "success"}
-
-    @app.api_route("/sessions/{session_id}/{path:path}", methods=["POST", "PATCH"])
-    async def session_proxy(
-        session_id: str, path: str, request: Request, background: BackgroundTasks
-    ):
-        if session_id not in sessions or not path.endswith("api/offer"):
-            return Response(status_code=404)
-        data = await request.json()
-        if request.method == "POST":
-            return await _offer(
-                SmallWebRTCRequest(
-                    sdp=data["sdp"],
-                    type=data["type"],
-                    pc_id=data.get("pc_id"),
-                    restart_pc=data.get("restart_pc"),
-                ),
-                background,
+        @app.get("/", include_in_schema=False)
+        async def root_off():
+            return Response(
+                "Browser calls are off on a public URL (they have no login). "
+                "Start with --browser to serve them anyway.\n",
+                media_type="text/plain",
+                status_code=404,
             )
-        await handler.handle_patch_request(
-            SmallWebRTCPatchRequest(
-                pc_id=data["pc_id"],
-                candidates=[IceCandidate(**c) for c in data.get("candidates", [])],
+
+    if browser:
+
+        @app.get("/", include_in_schema=False)
+        async def root():
+            return RedirectResponse(url="/client/")
+
+        @app.get("/status")
+        async def status():
+            # The prebuilt client reads this to pick a transport.
+            return {"status": "ready", "transports": ["webrtc"]}
+
+        @app.post("/start")
+        async def start(_request: Request):
+            session_id = str(uuid.uuid4())
+            sessions.add(session_id)
+            return {"sessionId": session_id}
+
+        @app.post("/api/offer")
+        async def offer(request: SmallWebRTCRequest, background: BackgroundTasks):
+            return await _offer(request, background)
+
+        @app.patch("/api/offer")
+        async def patch(request: SmallWebRTCPatchRequest):
+            await handler.handle_patch_request(request)
+            return {"status": "success"}
+
+        @app.api_route("/sessions/{session_id}/{path:path}", methods=["POST", "PATCH"])
+        async def session_proxy(
+            session_id: str, path: str, request: Request, background: BackgroundTasks
+        ):
+            if session_id not in sessions or not path.endswith("api/offer"):
+                return Response(status_code=404)
+            data = await request.json()
+            if request.method == "POST":
+                return await _offer(
+                    SmallWebRTCRequest(
+                        sdp=data["sdp"],
+                        type=data["type"],
+                        pc_id=data.get("pc_id"),
+                        restart_pc=data.get("restart_pc"),
+                    ),
+                    background,
+                )
+            await handler.handle_patch_request(
+                SmallWebRTCPatchRequest(
+                    pc_id=data["pc_id"],
+                    candidates=[IceCandidate(**c) for c in data.get("candidates", [])],
+                )
             )
-        )
-        return {"status": "success"}
+            return {"status": "success"}
 
     @app.post("/twilio/voice")
     async def twilio_voice(request: Request):
@@ -208,7 +243,8 @@ def create_app(
             if on_call_end:
                 on_call_end(run_id, call_sid)
 
-    from pipecat_ai_prebuilt.frontend import PipecatPrebuiltUI
+    if browser:
+        from pipecat_ai_prebuilt.frontend import PipecatPrebuiltUI
 
-    app.mount("/client", PipecatPrebuiltUI)
+        app.mount("/client", PipecatPrebuiltUI)
     return app

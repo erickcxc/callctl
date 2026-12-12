@@ -54,6 +54,52 @@ def test_phone_routes_off_without_public_url(store, tmp_path) -> None:
     assert c.post("/twilio/voice", data=FORM).status_code == 404
 
 
+def test_browser_routes_off_on_a_public_url(client) -> None:
+    # No login on browser calls, so a public server doesn't serve them unless asked.
+    assert client.get("/health").status_code == 200
+    root = client.get("/")
+    assert root.status_code == 404 and "--browser" in root.text
+    assert client.get("/status").status_code == 404
+    assert client.post("/start").status_code == 404
+    assert client.post("/api/offer", json={"sdp": "x", "type": "offer"}).status_code == 404
+    assert client.patch("/api/offer", json={"pc_id": "x"}).status_code == 404
+    assert client.post("/sessions/s1/api/offer", json={}).status_code == 404
+    assert client.get("/client/").status_code == 404
+
+
+def test_browser_routes_on_locally_or_when_asked(store, tmp_path) -> None:
+    agent = Agent(spec=AgentSpec(name="a1", greeting="hi"), path=tmp_path, prompt_text="p")
+    with TestClient(create_app(agent, store), base_url="http://localhost:7860") as local:
+        assert local.get("/status").json()["transports"] == ["webrtc"]
+        assert local.get("/client/").status_code == 200
+    opted = TestClient(create_app(agent, store, public_url=PUBLIC, browser=True))
+    assert opted.get("/status").status_code == 200
+    assert opted.post("/start").status_code == 200
+    assert opted.get("/client/").status_code == 200
+
+
+def test_local_browser_calls_ignore_a_tunnel_pointed_at_them(store, tmp_path) -> None:
+    # `agents talk`, then someone runs their own tunnel or proxy to the port.
+    agent = Agent(spec=AgentSpec(name="a1", greeting="hi"), path=tmp_path, prompt_text="p")
+    c = TestClient(create_app(agent, store), base_url="https://abc123.ngrok.app")
+    assert c.get("/status").status_code == 404
+    assert c.post("/start").status_code == 404
+    assert c.get("/client/").status_code == 404
+    assert c.get("/health").status_code == 200
+
+
+def test_no_tunnel_onto_a_port_already_in_use() -> None:
+    import socket
+
+    from callctl.tunnel import TunnelError, open_tunnel
+
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        s.listen()
+        with pytest.raises(TunnelError, match="already in use"):
+            open_tunnel(s.getsockname()[1])
+
+
 def test_stream_without_token_is_closed(client) -> None:
     with client.websocket_connect("/twilio/stream") as ws:
         ws.send_json({"event": "connected", "protocol": "Call", "version": "1.0.0"})
