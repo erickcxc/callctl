@@ -15,11 +15,13 @@ import base64
 import hashlib
 import json
 import os
+import re
 import socket
 import time
 import uuid
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import aiohttp
 import numpy as np
@@ -64,7 +66,11 @@ class ToolExpect(BaseModel):
     name: str
     called: bool = True
     # Each value must appear in the argument (case-insensitive); bools must match.
+    # Dates may be relative, resolved in the business's time zone when the suite loads:
+    # "{date:+1}", "{date:next-open}", "{date:tue}" (needs business.yaml).
     args: dict[str, Any] = Field(default_factory=dict)
+    # When set, the last matching call must have succeeded (true) or failed (false).
+    ok: bool | None = None
 
 
 class CheckSpec(BaseModel):
@@ -88,13 +94,36 @@ class ScenarioSpec(BaseModel):
     pass_probability: float = Field(0.7, gt=0.5, lt=1)
 
 
+DATE_TOKEN = re.compile(r"\{date:([^}]+)\}")
+
+
+def _resolve_dates(sc: ScenarioSpec, agent: Agent) -> None:
+    """Replace {date:...} tokens in tool expectations with real dates."""
+    tokens = [
+        v for e in sc.expect_tools for v in e.args.values() if isinstance(v, str) and "{date:" in v
+    ]
+    if not tokens:
+        return
+    from datetime import datetime
+
+    from callctl.fieldservice import load_business, resolve_date
+
+    business = load_business(agent.path)
+    today = datetime.now(ZoneInfo(business.timezone)).date()
+    for e in sc.expect_tools:
+        for k, v in e.args.items():
+            if isinstance(v, str):
+                e.args[k] = DATE_TOKEN.sub(lambda m: resolve_date(m.group(1), business, today), v)
+
+
 def load_scenarios(agent: Agent, only: list[str] | None = None) -> list[ScenarioSpec]:
     folder = agent.path / "tests"
     out = []
     for f in sorted(folder.glob("*.yaml")):
         try:
             sc = ScenarioSpec.model_validate(yaml.safe_load(f.read_text()))
-        except ValidationError as e:
+            _resolve_dates(sc, agent)
+        except (ValidationError, FileNotFoundError) as e:
             raise ValueError(f"{f}: {e}") from e
         if not only or sc.name in only:
             out.append(sc)
@@ -531,7 +560,8 @@ async def grade(
         if not matching:
             results.append({"check": f"{exp.name} called", "passed": False, "detail": "never"})
             continue
-        args = matching[-1]["arguments"]
+        last = matching[-1]
+        args = last["arguments"]
         bad = {k: args.get(k) for k, v in exp.args.items() if not _arg_ok(v, args.get(k))}
         results.append(
             {
@@ -540,6 +570,14 @@ async def grade(
                 "detail": args if not bad else {"wrong": bad, "got": args},
             }
         )
+        if exp.ok is not None:
+            results.append(
+                {
+                    "check": f"{exp.name} {'succeeded' if exp.ok else 'failed'}",
+                    "passed": bool(last["ok"]) == exp.ok,
+                    "detail": last["result"],
+                }
+            )
     if sc.ended_by_agent is not None:
         agent_ended = any(c["name"] == "end_call" and c["ok"] for c in calls) or agent_hung_up
         results.append(

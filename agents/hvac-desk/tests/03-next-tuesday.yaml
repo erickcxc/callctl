@@ -1,0 +1,21 @@
+name: next-tuesday
+description: Maintenance visit booked for a named weekday.
+caller:
+  persona: An organized homeowner scheduling a tune-up before the cold gets worse.
+  opener: Hi, I'd like to get my furnace tuned up. Do you have anything Tuesday morning?
+  facts:
+    name: Alicia Thornton, last name spelled T-H-O-R-N-T-O-N
+    address: 655 Woodward Heights, Ferndale
+    problem: yearly furnace tune-up
+    timing: the coming Tuesday, morning if possible, otherwise any time that Tuesday
+  behavior:
+    - If asked which Tuesday, say the coming one.
+max_turns: 12
+expect_tools:
+  - name: book_appointment
+    args: {date: "{date:tue}", job_type: maintenance, last_name: Thornton}
+    ok: true
+ended_by_agent: true
+checks:
+  - key: said_date
+    question: Did the agent say the date or "Tuesday" back when confirming the appointment?

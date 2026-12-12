@@ -57,7 +57,7 @@ flowchart LR
 |---|---|
 | [Models](docs/models.md) | Gemini Live, OpenAI realtime, or your own speech-to-text, LLM and text-to-speech stack |
 | [Phone](docs/phone.md) | Browser calls, Twilio inbound and outbound, hand-off to a person |
-| [Tools](docs/tools.md) | Signed webhooks and MCP servers, every call recorded |
+| [Tools](docs/tools.md) | Signed webhooks and MCP servers, every call recorded, and a local scheduling system to book against |
 | [Testing](docs/testing.md) | Simulated callers: a panicked caller, a price shopper, a hard-to-spell name and more, graded in code and by a decision model |
 | [Cost](docs/cost.md) | Every call priced from real usage: per hour, minute, second and outcome |
 | [Campaigns](docs/campaigns.md) | Calling hours in each contact's time zone, shared do-not-call, retries, a spend cap, resumable |

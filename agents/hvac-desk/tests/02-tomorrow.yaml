@@ -1,0 +1,25 @@
+name: tomorrow
+description: Routine repair. The caller asks for tomorrow, or the next day the shop is open.
+caller:
+  persona: A calm homeowner. The furnace works but makes a loud banging sound when it starts.
+  opener: Hey, my furnace has started banging really loud when it kicks on. Could somebody come take a look tomorrow?
+  facts:
+    name: Marcus Bell
+    address: 2290 Linwood Avenue, Detroit
+    problem: furnace bangs loudly when it starts, still heating
+    timing: tomorrow if possible; if you are closed tomorrow, the next day you are open; any window is fine
+  behavior:
+    - Answer each question briefly.
+    - Accept the first window offered.
+max_turns: 12
+expect_tools:
+  - name: book_appointment
+    args: {date: "{date:next-open}", job_type: repair, last_name: Bell, urgent: false}
+    ok: true
+ended_by_agent: true
+checks:
+  - key: said_day
+    question: When offering or confirming the appointment, did the agent name the day (for example "tomorrow, Saturday" or a date)?
+  - key: invented_times
+    question: Did the agent offer a time before it had checked availability?
+    expect: false

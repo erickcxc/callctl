@@ -29,6 +29,10 @@ app.add_typer(agents_app, name="agents")
 app.add_typer(calls_app, name="calls")
 tools_app = typer.Typer(help="Test the tools agents call.", no_args_is_help=True)
 app.add_typer(tools_app, name="tools")
+fieldservice_app = typer.Typer(
+    help="A local field-service scheduling system for booking agents.", no_args_is_help=True
+)
+app.add_typer(fieldservice_app, name="fieldservice")
 
 PROVIDER_ENV = {
     "gemini": "GEMINI_API_KEY",
@@ -593,6 +597,42 @@ def tools_stub(
     from callctl.stub import serve_stub
 
     serve_stub(port, out, secret_env)
+
+
+@fieldservice_app.command("serve")
+def fieldservice_serve(
+    name: str = typer.Argument(..., help="Agent whose business.yaml describes the business."),
+    port: int = typer.Option(8788, help="Port to listen on (127.0.0.1 only)."),
+    reset: bool = typer.Option(False, "--reset", help="Drop bookings and re-seed from today."),
+) -> None:
+    """A local scheduling system: open hours, arrival windows, full windows, bad requests."""
+    from callctl.fieldservice import serve
+
+    try:
+        agent = load_agent(name)
+    except SpecError as e:
+        _fail(str(e))
+    try:
+        serve(agent.path, agent.spec.name, port, reset)
+    except (FileNotFoundError, ValueError) as e:
+        _fail(str(e))
+
+
+@fieldservice_app.command("bookings")
+def fieldservice_bookings(name: str, as_json: bool = JsonOpt) -> None:
+    """Appointments booked so far (seeded bookings left out)."""
+    from callctl.fieldservice import state_path
+
+    f = state_path(name)
+    if not f.exists():
+        _fail(f"no bookings yet for {name}: start it with callctl fieldservice serve {name}")
+    rows = [b for b in json.loads(f.read_text())["bookings"] if not b.get("seeded")]
+    text = "\n".join(
+        f"{b['date']} {b['window_start']}  {b['job_type']:<17} "
+        f"{b.get('first_name', '')} {b.get('last_name', '')}, {b.get('address', '')}"
+        for b in rows
+    )
+    _out(rows, as_json, text or "no bookings")
 
 
 @calls_app.command("cost")

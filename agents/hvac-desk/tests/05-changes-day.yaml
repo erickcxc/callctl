@@ -1,0 +1,21 @@
+name: changes-day
+description: The caller picks a day, then changes it before confirming. The booking must use the new day.
+caller:
+  persona: A homeowner checking a calendar while talking.
+  opener: Hi, I need someone to look at my thermostat, it's not turning the heat on. Can you do Thursday?
+  facts:
+    name: Ruth Kowalski, last name spelled K-O-W-A-L-S-K-I
+    address: 4402 Second Avenue, Detroit
+    problem: thermostat does not turn the heat on
+    timing: you ask for Thursday first; after the agent offers Thursday times, say you just remembered you cannot do Thursday and ask for Friday instead; any Friday window works
+  behavior:
+    - Change the day only once.
+max_turns: 14
+expect_tools:
+  - name: book_appointment
+    args: {date: "{date:fri}", last_name: Kowalski}
+    ok: true
+ended_by_agent: true
+checks:
+  - key: read_back_new_day
+    question: When reading the booking back, did the agent say Friday (not Thursday)?
