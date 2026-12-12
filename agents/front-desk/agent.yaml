@@ -3,6 +3,7 @@ name: front-desk
 description: Front desk for Lakeview Plumbing, an example business. Books free estimates.
 greeting: Thanks for calling Lakeview Plumbing, this is the front desk. How can I help?
 prompt: prompt.md
+timezone: America/Detroit    # the agent is told today's date and time here on every call
 # realtime: one speech-to-speech model. cascaded: speech-to-text, then an LLM, then a voice.
 mode: realtime
 realtime:

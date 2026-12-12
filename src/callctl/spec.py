@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import re
+from datetime import datetime, tzinfo
 from pathlib import Path
 from typing import Literal
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import yaml
 from pydantic import (
@@ -220,6 +222,19 @@ class AgentSpec(BaseModel):
     transfer: TransferSpec | None = None
     outcome: OutcomeSpec | None = None
     privacy: PrivacySpec = Field(default_factory=PrivacySpec)
+    # The business's time zone (IANA, e.g. America/Detroit). The agent is told today's
+    # date and local time in it on every call. Default: business.yaml's, else this machine's.
+    timezone: str | None = None
+
+    @field_validator("timezone")
+    @classmethod
+    def _tz(cls, v: str | None) -> str | None:
+        if v is not None:
+            try:
+                ZoneInfo(v)
+            except (ZoneInfoNotFoundError, ValueError) as e:
+                raise ValueError(f"unknown time zone {v!r}") from e
+        return v
 
     @model_validator(mode="after")
     def _outcome_tool_exists(self):
@@ -258,9 +273,30 @@ class Agent(BaseModel):
     path: Path
     prompt_text: str
 
-    def system_instruction(self, with_greeting: bool = True, caller: str | None = None) -> str:
+    def tz(self) -> tzinfo:
+        """Where the business is: agent.yaml's timezone, else business.yaml's, else local."""
+        name = self.spec.timezone
+        business = self.path / "business.yaml"
+        if name is None and business.exists():
+            name = (yaml.safe_load(business.read_text()) or {}).get("timezone")
+        if name:
+            return ZoneInfo(name)
+        local = datetime.now().astimezone().tzinfo
+        assert local is not None
+        return local
+
+    def system_instruction(
+        self, with_greeting: bool = True, caller: str | None = None, now: datetime | None = None
+    ) -> str:
+        # Models have no clock. Without this, "tomorrow" is a guess, often a day off.
+        local = (now or datetime.now(tz=self.tz())).astimezone(self.tz())
+        hour = local.strftime("%I:%M %p").lstrip("0")
         text = (
             f"{self.prompt_text.strip()}\n\n"
+            f"Right now it is {local.strftime('%A, %B')} {local.day}, {local.year},"
+            f" {hour} where the business is ({local.tzname()}). Work out any day the caller"
+            " names (today, tomorrow, Tuesday) from this date, and say the date back when you"
+            " confirm. "
             "This is a live voice call. Keep replies short and spoken, one or two sentences. "
             "No lists, no markdown, no emojis. "
             "If you did not clearly hear or understand something, ask the caller to repeat it;"
