@@ -41,3 +41,33 @@ reply latency avg 1.40s, max 1.40s
 This example comes from the tests: a booking that failed while the agent told the caller it worked. `--json` prints the same trace as data, for scripts and agents.
 
 Timing: caller turns are stamped when the caller starts speaking. Agent turns are stamped when the agent finishes, and tool calls when they start. So a goodbye can appear just after the `end_call` it came before.
+
+## Rolling out a change behind a flag
+
+A fix to a live agent should be testable side by side with the old behavior, and easy to turn off. Declare the flag in `agent.yaml` with its default:
+
+```yaml
+flags:
+  short_greeting: false
+```
+
+Most fixes are prompt changes, so a flag can switch a section of `prompt.md`. The markers are HTML comments, so the prompt still reads cleanly:
+
+```markdown
+<!-- if short_greeting -->
+Keep the greeting under five words.
+<!-- end -->
+<!-- if not short_greeting -->
+Greet the caller warmly and give the business name.
+<!-- end -->
+```
+
+Code reads a flag with `agent.flag("short_greeting")`. A flag that isn't declared fails when the agent loads, in the prompt or on the command line, so a typo can't silently read as off. Set flags per run without editing the file:
+
+```bash
+uv run callctl test my-agent --flag short_greeting=off   # the old behavior
+uv run callctl test my-agent --flag short_greeting=on    # the change
+uv run callctl calls transcript last                    # the header shows the flags in force
+```
+
+`talk`, `call`, `serve` and `test` all take `--flag`. The flags in force are saved on every call record, so results from both sides stay comparable after the fact.

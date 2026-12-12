@@ -70,7 +70,12 @@ async def run_session(
         )
     services = build_services(agent, caller)
     realtime = agent.spec.mode == "realtime"
-    run_id = store.start_run(agent.spec.name, channel, redact=tuple(agent.spec.privacy.redact))
+    run_id = store.start_run(
+        agent.spec.name,
+        channel,
+        redact=tuple(agent.spec.privacy.redact),
+        flags=agent.spec.flags,
+    )
     logger.info(f"run {run_id} started: agent={agent.spec.name} channel={channel}")
     # Record which models served the call, so session-billed models are priced
     # even if they report no token usage.

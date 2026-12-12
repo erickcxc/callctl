@@ -115,6 +115,57 @@ class EndCallSpec(BaseModel):
 
 TOOL_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 BUILTIN_TOOLS = {"end_call", "transfer_call"}
+FLAG_VALUES = {"on": True, "off": False, "true": True, "false": False}
+# A prompt section kept only when a flag is on (or off, with "not"):
+#   <!-- if short_greeting --> ... <!-- end -->
+# HTML comments, so the prompt still reads cleanly as markdown.
+FLAG_BLOCK_RE = re.compile(r"<!--\s*(if|end)\b\s*(not\s+)?([a-z0-9_]*)\s*-->")
+
+
+def flag_blocks(prompt: str) -> list[tuple[int, int, str, bool]]:
+    """(start, end, flag, keep_when) for each flagged section. Raises ValueError on a section
+    that is nested, unclosed or closed without being opened."""
+    blocks: list[tuple[int, int, str, bool]] = []
+    open_at: tuple[int, str, bool] | None = None
+    for m in FLAG_BLOCK_RE.finditer(prompt):
+        kind, negated, name = m.group(1), bool(m.group(2)), m.group(3)
+        line = prompt.count("\n", 0, m.start()) + 1
+        if kind == "if":
+            if not name:
+                raise ValueError(f"line {line}: '<!-- if -->' needs a flag name")
+            if open_at:
+                raise ValueError(f"line {line}: flagged sections can't be nested")
+            open_at = (m.start(), name, not negated)
+        else:
+            if not open_at:
+                raise ValueError(f"line {line}: '<!-- end -->' without an '<!-- if ... -->'")
+            blocks.append((open_at[0], m.end(), open_at[1], open_at[2]))
+            open_at = None
+    if open_at:
+        line = prompt.count("\n", 0, open_at[0]) + 1
+        raise ValueError(f"line {line}: '<!-- if {open_at[1]} -->' is never closed")
+    return blocks
+
+
+def render_prompt(prompt: str, flags: dict[str, bool]) -> str:
+    """The prompt with each flagged section kept or dropped, and the markers removed."""
+    blocks = flag_blocks(prompt)
+    if not blocks:
+        return prompt.strip()  # unflagged prompts reach the model exactly as written
+    out, pos = "", 0
+    for start, end, name, keep_when in blocks:
+        out += prompt[pos:start]
+        kept = FLAG_BLOCK_RE.sub("", prompt[start:end]) if flags[name] == keep_when else ""
+        # Tidy only the seam where a marker or section was cut, never the author's own text.
+        seam = len(out.rstrip("\n"))
+        out = out[:seam] + ("\n\n" if seam else "") + kept.strip("\n")
+        pos = end
+    rest = prompt[pos:].lstrip("\n")
+    if rest:
+        out = out.rstrip("\n") + "\n\n" + rest
+    return out.strip()
+
+
 E164_RE = re.compile(r"^\+[1-9][0-9]{6,14}$")
 
 
@@ -242,6 +293,18 @@ class AgentSpec(BaseModel):
     def _tz(cls, v: str | None) -> str | None:
         return None if v is None else check_zone(v)
 
+    # Feature flags: name -> default. Override per run with --flag name=on|off. The flags
+    # in force are saved on every call, so a change can roll out and be compared safely.
+    flags: dict[str, bool] = Field(default_factory=dict)
+
+    @field_validator("flags")
+    @classmethod
+    def _flag_names(cls, v: dict[str, bool]) -> dict[str, bool]:
+        bad = [k for k in v if not TOOL_NAME_RE.match(k)]
+        if bad:
+            raise ValueError(f"flag names use lowercase letters, digits and underscores: {bad}")
+        return v
+
     @model_validator(mode="after")
     def _outcome_tool_exists(self):
         if self.outcome and self.outcome.tool not in {t.name for t in self.tools}:
@@ -295,6 +358,29 @@ class Agent(BaseModel):
         """False when the agent falls back to this machine's zone (UTC on most servers)."""
         return bool(self.spec.timezone or self.business_timezone)
 
+    def flag(self, name: str) -> bool:
+        """Whether a flag is on. Raises for a flag the agent does not declare, so a typo in
+        code fails loudly instead of silently reading as off."""
+        if name not in self.spec.flags:
+            raise KeyError(f"flag {name!r} is not declared in {self.spec.name}'s agent.yaml")
+        return self.spec.flags[name]
+
+    def with_flags(self, overrides: list[str] | None) -> Agent:
+        """A copy with flags set from 'name=on' / 'name=off' strings."""
+        if not overrides:
+            return self
+        flags = dict(self.spec.flags)
+        for item in overrides:
+            name, sep, value = item.partition("=")
+            value = value.strip().lower()
+            if not sep or value not in FLAG_VALUES:
+                raise SpecError(f"--flag {item!r}: use name=on or name=off")
+            if name not in flags:
+                declared = ", ".join(sorted(flags)) or "none"
+                raise SpecError(f"unknown flag {name!r} (declared: {declared})")
+            flags[name] = FLAG_VALUES[value]
+        return self.model_copy(update={"spec": self.spec.model_copy(update={"flags": flags})})
+
     def system_instruction(
         self, with_greeting: bool = True, caller: str | None = None, now: datetime | None = None
     ) -> str:
@@ -302,7 +388,7 @@ class Agent(BaseModel):
         local = (now or datetime.now(tz=self.tz())).astimezone(self.tz())
         hour = local.strftime("%I:%M %p").lstrip("0")
         text = (
-            f"{self.prompt_text.strip()}\n\n"
+            f"{render_prompt(self.prompt_text, self.spec.flags)}\n\n"
             f"Right now it is {local.strftime('%A, %B')} {local.day}, {local.year},"
             f" {hour} where the business is ({local.tzname()}). Work out any day the caller"
             " names (today, tomorrow, Tuesday) from this date, and say the date back when you"
@@ -373,6 +459,15 @@ def load_agent(name_or_path: str, root: Path | None = None) -> Agent:
     prompt_text = prompt_file.read_text()
     if not prompt_text.strip():
         raise SpecError(f"prompt file is empty: {prompt_file}")
+    try:
+        undeclared = sorted({b[2] for b in flag_blocks(prompt_text)} - set(spec.flags))
+    except ValueError as e:
+        raise SpecError(f"{prompt_file}: {e}") from e
+    if undeclared:
+        raise SpecError(
+            f"{prompt_file}: flags used in the prompt but not declared in agent.yaml: "
+            + ", ".join(undeclared)
+        )
     business_tz = None
     business = path / "business.yaml"
     if spec.timezone is None and business.exists():

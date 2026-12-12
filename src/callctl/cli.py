@@ -47,6 +47,9 @@ PROVIDER_ENV = {
 
 JsonOpt = typer.Option(False, "--json", help="Print JSON.")
 ScenarioOpt = typer.Option(None, "--scenario", "-s", help="Only these scenarios.")
+FlagOpt = typer.Option(
+    None, "--flag", help="Set a feature flag for this run: name=on or name=off. Repeatable."
+)
 StubOutOpt = typer.Option(Path(".callctl/stub.jsonl"), help="Append every request here.")
 
 
@@ -186,10 +189,11 @@ def agents_talk(
     name: str,
     port: int = typer.Option(7860, help="Local port."),
     open_browser: bool = typer.Option(True, "--open/--no-open", help="Open the browser."),
+    flag: list[str] = FlagOpt,
 ) -> None:
     """Talk to an agent in your browser (local, no phone number)."""
     try:
-        agent = load_agent(name)
+        agent = load_agent(name).with_flags(flag)
     except SpecError as e:
         _fail(str(e))
     problems = []
@@ -216,10 +220,10 @@ def agents_talk(
         store.close()
 
 
-def _load_ready(name: str) -> Agent:
+def _load_ready(name: str, flags: list[str] | None = None) -> Agent:
     """Load an agent and check its provider keys, or exit with the problems."""
     try:
-        agent = load_agent(name)
+        agent = load_agent(name).with_flags(flags)
     except SpecError as e:
         _fail(str(e))
     problems = []
@@ -253,6 +257,7 @@ def agents_serve(
     tunnel_: bool = typer.Option(
         False, "--tunnel", help="Open a public URL (cloudflared, else ngrok)."
     ),
+    flag: list[str] = FlagOpt,
 ) -> None:
     """Answer phone calls (and browser calls). Prints the URL to set on your number."""
     import uvicorn
@@ -260,7 +265,7 @@ def agents_serve(
     from callctl.server import create_app
     from callctl.tunnel import TunnelError, open_tunnel
 
-    agent = _load_ready(name)
+    agent = _load_ready(name, flag)
     _phone_ready()
     if not public_url and not tunnel_:
         _fail("pass --public-url or --tunnel so Twilio can reach this machine")
@@ -295,6 +300,7 @@ def agents_call(
     ),
     port: int = typer.Option(7860, help="Local port."),
     public_url: str | None = typer.Option(None, help="Your public HTTPS URL, if you have one."),
+    flag: list[str] = FlagOpt,
 ) -> None:
     """Place one outbound call with an agent, then print the transcript and cost.
 
@@ -309,7 +315,7 @@ def agents_call(
     from callctl.telephony import TelephonyError, dial
     from callctl.tunnel import TunnelError, open_tunnel
 
-    agent = _load_ready(name)
+    agent = _load_ready(name, flag)
     _phone_ready()
     from_ = from_ or os.environ.get("TWILIO_PHONE_NUMBER")
     for label, num in (("--to", to), ("--from", from_)):
@@ -373,6 +379,7 @@ def run_tests(
     grader: str = typer.Option(
         "gemini", help="gemini, claude, or both (gemini decides; claude recorded to compare)."
     ),
+    flag: list[str] = FlagOpt,
     as_json: bool = JsonOpt,
 ) -> None:
     """Simulated calls against an agent, graded on what it did. Prints the cost first."""
@@ -382,7 +389,7 @@ def run_tests(
 
     from callctl.sim import estimate_per_call, load_scenarios, scheduling, simulate
 
-    agent = _load_ready(name)
+    agent = _load_ready(name, flag)
     graders = {"gemini": ("gemini",), "claude": ("claude",), "both": ("gemini", "claude")}.get(
         grader
     )
@@ -568,10 +575,12 @@ def calls_transcript(
         for c in calls
     ]
     text = "\n".join(line for _, line in sorted(events, key=lambda e: e[0]))
+    flags = store.run_flags(r.id)
+    shown = " ".join(f"{k}={'on' if v else 'off'}" for k, v in sorted(flags.items()))
     _out(
-        {"run": r.__dict__, "turns": turns, "tool_calls": calls},
+        {"run": r.__dict__, "flags": flags, "turns": turns, "tool_calls": calls},
         as_json,
-        f"run {r.id} ({r.agent}) {r.status}\n{text}",
+        f"run {r.id} ({r.agent}) {r.status}{'  flags: ' + shown if shown else ''}\n{text}",
     )
 
 

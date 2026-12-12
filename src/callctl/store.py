@@ -87,6 +87,27 @@ create table if not exists dnc (
 """
 
 
+# Schema changes after the first release, in order. `pragma user_version` records how
+# many have been applied, so a database made by an older callctl is brought up to date
+# when it is opened. Append only; never edit a step that has shipped.
+MIGRATIONS: list[str] = [
+    "alter table runs add column flags text",  # 1: feature flags in force on the call
+]
+
+
+def migrate(db: sqlite3.Connection) -> None:
+    (version,) = db.execute("pragma user_version").fetchone()
+    for i, step in enumerate(MIGRATIONS[version:], start=version + 1):
+        with db:
+            try:
+                db.execute(step)
+            except sqlite3.OperationalError as e:
+                # A database created after the column was added to SCHEMA already has it.
+                if "duplicate column" not in str(e):
+                    raise
+            db.execute(f"pragma user_version = {i}")
+
+
 def now() -> str:
     return datetime.now(UTC).isoformat(timespec="milliseconds")
 
@@ -110,6 +131,7 @@ class Store:
         # Deleted rows are overwritten with zeros, so a purge leaves nothing on disk.
         self._db.execute("pragma secure_delete = on")
         self._db.executescript(SCHEMA)
+        migrate(self._db)
         # Per-run redaction: card numbers and SSNs always, more if the agent asks.
         self._redact: dict[str, tuple[str, ...]] = {}
 
@@ -120,15 +142,26 @@ class Store:
     def close(self) -> None:
         self._db.close()
 
-    def start_run(self, agent: str, channel: str, redact: tuple[str, ...] = ()) -> str:
+    def start_run(
+        self,
+        agent: str,
+        channel: str,
+        redact: tuple[str, ...] = (),
+        flags: dict[str, bool] | None = None,
+    ) -> str:
         run_id = uuid.uuid4().hex[:12]
         self._redact[run_id] = (*ALWAYS, *redact)
         with self._db:
             self._db.execute(
-                "insert into runs (id, agent, channel, started_at) values (?, ?, ?, ?)",
-                (run_id, agent, channel, now()),
+                "insert into runs (id, agent, channel, started_at, flags) values (?, ?, ?, ?, ?)",
+                (run_id, agent, channel, now(), json.dumps(flags) if flags else None),
             )
         return run_id
+
+    def run_flags(self, run_id: str) -> dict[str, bool]:
+        """The feature flags that were in force on a call ({} if none were declared)."""
+        row = self._db.execute("select flags from runs where id = ?", (run_id,)).fetchone()
+        return json.loads(row[0]) if row and row[0] else {}
 
     def end_run(self, run_id: str, status: str = "completed") -> None:
         with self._db:
