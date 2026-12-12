@@ -39,9 +39,11 @@ A booking agent is only as good as the calendar it books against. `callctl field
 The business lives next to the agent in `business.yaml`. The example `hvac-desk` agent books service visits with two tools, `check_availability` and `book_appointment`:
 
 ```bash
-uv run callctl fieldservice serve hvac-desk --reset   # http://127.0.0.1:8788, re-seeded from today
-uv run callctl test hvac-desk                         # simulated callers book against it
+uv run callctl fieldservice serve hvac-desk --reset   # for browser or phone calls: http://127.0.0.1:8788
+uv run callctl test hvac-desk                         # simulated callers, each with a fresh calendar
 uv run callctl fieldservice bookings hvac-desk        # what got booked
 ```
 
-Scenario expectations can use relative dates, resolved in the business's time zone: `{date:+1}`, `{date:next-open}` and `{date:tue}`. Add `ok: true` to require that the booking succeeded, not just that the agent tried.
+`callctl test` starts its own copy for each scenario, seeded fresh, so no result depends on what an earlier scenario booked (stop `fieldservice serve` first; they share the port). A server left running re-seeds itself on the first request of a new day, and `POST /reset` re-seeds on demand.
+
+Scenario expectations can use relative dates, resolved in the business's time zone: `{date:+1}`, `{date:next-open}` and `{date:tue}` (the first Tuesday after today, never today). Add `ok: true` to require that the booking succeeded, not just that the agent tried.

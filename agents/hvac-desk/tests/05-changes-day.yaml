@@ -7,7 +7,7 @@ caller:
     name: Ruth Kowalski, last name spelled K-O-W-A-L-S-K-I
     address: 4402 Second Avenue, Detroit
     problem: thermostat does not turn the heat on
-    timing: you ask for Thursday first; after the agent offers Thursday times, say you just remembered you cannot do Thursday and ask for Friday instead; any Friday window works
+    timing: you ask for the next Thursday after today first; after the agent offers Thursday times, say you just remembered you cannot do Thursday and ask for the next Friday after today instead (never today); any Friday window works
   behavior:
     - Change the day only once.
 max_turns: 14

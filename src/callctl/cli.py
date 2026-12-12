@@ -374,7 +374,7 @@ def run_tests(
 
     import aiohttp
 
-    from callctl.sim import estimate_per_call, load_scenarios, simulate
+    from callctl.sim import estimate_per_call, load_scenarios, scheduling, simulate
 
     agent = _load_ready(name)
     graders = {"gemini": ("gemini",), "claude": ("claude",), "both": ("gemini", "claude")}.get(
@@ -415,7 +415,8 @@ def run_tests(
                         return
                     typer.echo(f"  {sc.name} #{i + 1} ...", nl=False)
                     try:
-                        r = await simulate(agent, sc, store, session, cache, graders)
+                        async with scheduling(agent):
+                            r = await simulate(agent, sc, store, session, cache, graders)
                     except Exception as e:  # one broken call should not stop the suite
                         r = {"scenario": sc.name, "passed": False, "error": str(e), "results": []}
                     r["attempt"] = i + 1
@@ -623,6 +624,10 @@ def fieldservice_bookings(name: str, as_json: bool = JsonOpt) -> None:
     """Appointments booked so far (seeded bookings left out)."""
     from callctl.fieldservice import state_path
 
+    try:
+        name = load_agent(name).spec.name  # accepts a path, like serve does
+    except SpecError as e:
+        _fail(str(e))
     f = state_path(name)
     if not f.exists():
         _fail(f"no bookings yet for {name}: start it with callctl fieldservice serve {name}")

@@ -181,3 +181,85 @@ def test_example_agent_and_scenarios_load():
     booked = next(e for e in tomorrow.expect_tools if e.name == "book_appointment")
     assert "{date:" not in booked.args["date"]
     date.fromisoformat(booked.args["date"])
+
+
+def test_business_needs_an_open_window():
+    with pytest.raises(ValueError, match="open long enough"):
+        business(hours={"sat": (9, 10)}, seed=[])
+    with pytest.raises(ValueError, match="open long enough"):
+        business(hours={}, seed=[])
+
+
+def test_seeds_go_stale_the_next_day(tmp_path):
+    clock = {"now": FRIDAY_9AM}
+    s = Schedule(business(), tmp_path / "s.json", clock=lambda: clock["now"])
+    s.reset()
+    assert not s.stale()
+    clock["now"] = datetime(2026, 12, 12, 9, 0, tzinfo=TZ)
+    reloaded = Schedule(business(), tmp_path / "s.json", clock=lambda: clock["now"])
+    assert reloaded.stale()  # yesterday's seeds no longer describe today's calendar
+
+
+def test_server_reseeds_after_midnight_and_on_reset(tmp_path):
+    clock = {"now": FRIDAY_9AM}
+    s = Schedule(business(), tmp_path / "s.json", clock=lambda: clock["now"])
+    s.reset()
+    c = TestClient(create_app(s))
+    assert c.post("/appointments", json={"arguments": book_args()}).status_code == 201
+    assert c.post("/reset").json()["seeded_on"] == "2026-12-11"
+    assert c.get("/appointments").json()["bookings"] == []
+    c.post("/appointments", json={"arguments": book_args()})
+    clock["now"] = datetime(2026, 12, 12, 9, 0, tzinfo=TZ)
+    c.post("/availability", json={"date": "2026-12-14"})  # first request of the new day
+    assert s.seeded_on == "2026-12-12"
+    assert c.get("/appointments").json()["bookings"] == []
+
+
+def test_local_port():
+    from callctl.fieldservice import local_port
+
+    agent = load_agent("hvac-desk", ROOT)
+    assert local_port(agent.spec.tools) == 8788
+
+
+async def test_running_gives_each_scenario_a_fresh_calendar(tmp_path):
+    import socket
+
+    import aiohttp
+
+    from callctl.fieldservice import running
+
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    agent = load_agent("hvac-desk", ROOT)
+    url = f"http://127.0.0.1:{port}"
+    async with aiohttp.ClientSession() as http:
+        async with running(agent.path, port, tmp_path):
+            day = resolve_date("next-open", load_business(agent.path), datetime.now(TZ).date())
+            r = await http.post(f"{url}/availability", json={"date": day})
+            first = await r.json()
+            open_start = first["windows"][0]["window_start"]
+            r = await http.post(
+                f"{url}/appointments",
+                json={"arguments": book_args(date=day, window_start=open_start)},
+            )
+            assert r.status == 201
+        async with running(agent.path, port, tmp_path):
+            r = await http.post(f"{url}/availability", json={"date": day})
+            assert await r.json() == first  # the booking from the last scenario is gone
+
+
+def test_bookings_command_accepts_a_path(tmp_path, monkeypatch):
+    from typer.testing import CliRunner
+
+    from callctl.cli import app
+    from callctl.fieldservice import state_path
+
+    monkeypatch.chdir(tmp_path)
+    s = Schedule(business(), state_path("hvac-desk"), clock=lambda: FRIDAY_9AM)
+    s.reset()
+    s.book(book_args())
+    r = CliRunner().invoke(app, ["fieldservice", "bookings", str(ROOT / "agents/hvac-desk")])
+    assert r.exit_code == 0, r.output
+    assert "Bell" in r.output

@@ -358,6 +358,24 @@ def _free_port() -> int:
         return s.getsockname()[1]
 
 
+def scheduling(agent: Agent):
+    """A fresh scheduling system for one simulated call, when the agent has a business.
+
+    Agents with a business.yaml book against `callctl fieldservice`; each scenario gets
+    its own seeded calendar so no result depends on an earlier booking.
+    """
+    import contextlib
+
+    from callctl.fieldservice import BUSINESS_FILE, local_port, running
+
+    if not (agent.path / BUSINESS_FILE).exists():
+        return contextlib.nullcontext()
+    port = local_port(agent.spec.tools)
+    if port is None:
+        return contextlib.nullcontext()
+    return running(agent.path, port, Path(".callctl/fieldservice/sim"))
+
+
 async def simulate(
     agent: Agent,
     sc: ScenarioSpec,

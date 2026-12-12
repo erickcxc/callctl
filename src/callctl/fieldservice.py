@@ -74,6 +74,8 @@ class BusinessSpec(BaseModel):
 
     @model_validator(mode="after")
     def _seed_fits(self) -> BusinessSpec:
+        if not any(e - s >= self.window_hours for s, e in self.hours.values()):
+            raise ValueError(f"no day is open long enough for a {self.window_hours} hour window")
         for s in self.seed:
             if s.count > self.technicians:
                 raise ValueError(f"seed on open day {s.day} exceeds technicians")
@@ -99,7 +101,9 @@ def window_starts(business: BusinessSpec, d: date) -> list[int]:
 def open_day(business: BusinessSpec, today: date, n: int) -> date:
     """Today for n = 0, else the nth day after today that the business is open."""
     d, seen = today, 0
-    while seen < n:
+    for _ in range(7 * n):  # every week has an open day (BusinessSpec checks it)
+        if seen == n:
+            break
         d += timedelta(days=1)
         if window_starts(business, d):
             seen += 1
@@ -162,8 +166,15 @@ class Schedule:
         self.state_file = state_file
         self._clock = clock or (lambda: datetime.now(self.tz))
         self.bookings: list[dict] = []
+        self.seeded_on: str | None = None
         if state_file.exists():
-            self.bookings = json.loads(state_file.read_text())["bookings"]
+            state = json.loads(state_file.read_text())
+            self.bookings = state["bookings"]
+            self.seeded_on = state.get("seeded_on")
+
+    def stale(self) -> bool:
+        """Seeds are relative to the day they were made; yesterday's are meaningless."""
+        return self.seeded_on != self.now().date().isoformat()
 
     def now(self) -> datetime:
         return self._clock().astimezone(self.tz)
@@ -172,6 +183,7 @@ class Schedule:
         """Drop all bookings and add the seeded ones, relative to today."""
         today = self.now().date()
         self.bookings = []
+        self.seeded_on = today.isoformat()
         for s in self.business.seed:
             day = open_day(self.business, today, s.day)
             starts = window_starts(self.business, day)
@@ -191,7 +203,8 @@ class Schedule:
 
     def save(self) -> None:
         self.state_file.parent.mkdir(parents=True, exist_ok=True)
-        self.state_file.write_text(json.dumps({"bookings": self.bookings}, indent=2))
+        state = {"seeded_on": self.seeded_on, "bookings": self.bookings}
+        self.state_file.write_text(json.dumps(state, indent=2))
 
     # ---- queries ----
 
@@ -309,6 +322,8 @@ def create_app(schedule: Schedule) -> FastAPI:
     app = FastAPI(title=f"field service: {schedule.business.name}")
 
     async def handle(request: Request, fn: Callable[[dict], dict], ok: int = 200):
+        if schedule.stale():  # a server left running past midnight re-seeds for the new day
+            schedule.reset()
         try:
             payload = json.loads(await request.body() or b"{}")
         except json.JSONDecodeError:
@@ -326,6 +341,11 @@ def create_app(schedule: Schedule) -> FastAPI:
     async def book(request: Request):
         return await handle(request, schedule.book, ok=201)
 
+    @app.post("/reset")
+    async def reset():
+        schedule.reset()
+        return {"ok": True, "seeded_on": schedule.seeded_on}
+
     @app.get("/appointments")
     async def list_bookings():
         return {"bookings": [b for b in schedule.bookings if not b.get("seeded")]}
@@ -342,10 +362,66 @@ def serve(agent_path: Path, agent_name: str, port: int, reset: bool) -> None:
 
     business = load_business(agent_path)
     schedule = Schedule(business, state_path(agent_name))
-    if reset or not schedule.state_file.exists():
+    if reset or schedule.stale():
         schedule.reset()
     print(
         f"field service for {business.name} on http://127.0.0.1:{port}"
         f"  ({business.timezone}, state {schedule.state_file})"
     )
     uvicorn.run(create_app(schedule), host="127.0.0.1", port=port, log_level="warning")
+
+
+def local_port(tools: list) -> int | None:
+    """The port of the local scheduling system an agent's tools point at, if any."""
+    from urllib.parse import urlparse
+
+    ports = {
+        urlparse(t.url).port
+        for t in tools
+        if urlparse(t.url).hostname in ("127.0.0.1", "localhost")
+    }
+    ports.discard(None)
+    if len(ports) > 1:
+        raise ValueError(f"tools point at more than one local port: {sorted(ports)}")
+    return ports.pop() if ports else None
+
+
+class running:
+    """A fresh, seeded scheduling system for one simulated call (async context manager).
+
+    Each scenario starts from the same calendar, so results never depend on what an
+    earlier scenario or run booked.
+    """
+
+    def __init__(self, agent_path: Path, port: int, state_dir: Path) -> None:
+        self.business = load_business(agent_path)
+        self.port = port
+        self.schedule = Schedule(self.business, state_dir / f"{uuid.uuid4().hex[:8]}.json")
+
+    async def __aenter__(self) -> Schedule:
+        import asyncio
+        import socket
+
+        import uvicorn
+
+        with socket.socket() as s:
+            if s.connect_ex(("127.0.0.1", self.port)) == 0:
+                raise RuntimeError(
+                    f"port {self.port} is in use: stop `callctl fieldservice serve` first;"
+                    " tests start their own fresh copy"
+                )
+        self.schedule.reset()
+        config = uvicorn.Config(
+            create_app(self.schedule), host="127.0.0.1", port=self.port, log_level="warning"
+        )
+        self.server = uvicorn.Server(config)
+        self.task = asyncio.create_task(self.server.serve())
+        while not self.server.started:
+            if self.task.done():
+                self.task.result()  # surface the startup error
+            await asyncio.sleep(0.02)
+        return self.schedule
+
+    async def __aexit__(self, *exc) -> None:
+        self.server.should_exit = True
+        await self.task
