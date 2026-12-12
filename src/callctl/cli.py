@@ -76,6 +76,14 @@ def main(
 ) -> None:
     """callctl."""
     load_dotenv(Path.cwd() / ".env")
+    # Pipecat logs every transcription and TTS line at DEBUG, unredacted. Stay at INFO
+    # unless asked, so raw caller speech doesn't end up in stderr or a service's log.
+    from loguru import logger
+
+    logger.remove()
+    # diagnose=False: a traceback never prints local variables, so tool arguments stay out.
+    level = os.environ.get("CALLCTL_LOG_LEVEL", "INFO").upper()
+    logger.add(sys.stderr, level=level, diagnose=False)
 
 
 @app.command()

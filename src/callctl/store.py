@@ -6,7 +6,7 @@ import json
 import sqlite3
 import uuid
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from callctl.privacy import ALWAYS, redact, redact_obj
@@ -111,6 +111,16 @@ def migrate(db: sqlite3.Connection) -> None:
             db.execute(f"pragma user_version = {i}")
 
 
+# Longer than the longest call allowed (end_call.max_duration_secs caps at an hour): a run
+# this old that never ended belongs to a process that died.
+STALE_RUN = timedelta(hours=2)
+
+
+def _redacted_json(obj: object, kinds: tuple[str, ...]) -> str:
+    # Serialize first, so values only `default=str` can turn into text are redacted too.
+    return json.dumps(redact_obj(json.loads(json.dumps(obj, default=str)), kinds))
+
+
 def now() -> str:
     return datetime.now(UTC).isoformat(timespec="milliseconds")
 
@@ -131,7 +141,8 @@ class Store:
         base.mkdir(parents=True, exist_ok=True)
         self.path = base / DB_NAME
         self._db = sqlite3.connect(self.path)
-        # Deleted rows are overwritten with zeros, so a purge leaves nothing on disk.
+        # Deleted rows are overwritten with zeros inside the database file. The rollback
+        # journal of the delete is a separate file, removed but not overwritten.
         self._db.execute("pragma secure_delete = on")
         self._db.executescript(SCHEMA)
         migrate(self._db)
@@ -180,19 +191,31 @@ class Store:
             (n,) = self._db.execute(
                 "select count(*) from turns where run_id = ?", (run_id,)
             ).fetchone()
+            # The last few turns are context: once "what's your social?" has been asked,
+            # bare digits in the answer, or in the agent's readback, are an SSN.
+            recent = self._db.execute(
+                "select text from turns where run_id = ? order by idx desc limit 3", (run_id,)
+            ).fetchall()
+            clean = redact(text, self._kinds(run_id), context=" ".join(r[0] for r in recent))
             self._db.execute(
                 "insert into turns (run_id, idx, role, text, at, interrupted)"
                 " values (?, ?, ?, ?, ?, ?)",
-                (run_id, n, role, redact(text, self._kinds(run_id)), at or now(), int(interrupted)),
+                (run_id, n, role, clean, at or now(), int(interrupted)),
             )
 
     def _kinds(self, run_id: str) -> tuple[str, ...]:
         return self._redact.get(run_id, ALWAYS)
 
     def purge(self, before: str, agent: str | None = None) -> int:
-        """Delete finished runs that started before `before` (ISO time), with all their data."""
-        q = "select id from runs where started_at < ? and ended_at is not null"
-        args: tuple = (before,)
+        """Delete runs that started before `before` (ISO time), with all their data.
+
+        A run that never ended (the process died mid-call) is purged too once it is older
+        than any call could last, so a crash never keeps a transcript past its retention.
+        A call still on the line is left alone.
+        """
+        dead = (datetime.now(UTC) - STALE_RUN).isoformat(timespec="milliseconds")
+        q = "select id from runs where started_at < ? and (ended_at is not null or started_at < ?)"
+        args: tuple = (before, dead)
         if agent:
             q += " and agent = ?"
             args += (agent,)
@@ -223,8 +246,8 @@ class Store:
                 (
                     run_id,
                     name,
-                    json.dumps(redact_obj(arguments, self._kinds(run_id)), default=str),
-                    json.dumps(redact_obj(result, self._kinds(run_id)), default=str),
+                    _redacted_json(arguments, self._kinds(run_id)),
+                    _redacted_json(result, self._kinds(run_id)),
                     int(ok),
                     round(ms, 1),
                     now(),
