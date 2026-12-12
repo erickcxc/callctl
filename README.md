@@ -10,7 +10,7 @@ Open source. Built on [Pipecat](https://github.com/pipecat-ai/pipecat). Runs fro
 
 ## What the tests catch
 
-Found while building the example agent. Each one would have reached a real caller.
+Found while building the example agents. Each one would have reached a real caller.
 
 | Bug | Fix |
 |---|---|
@@ -19,6 +19,7 @@ Found while building the example agent. Each one would have reached a real calle
 | Caller transcripts arrived late, so saves looked premature | Caller turns are stamped from the first word spoken |
 | A caller with a flooding basement was never told it was urgent | Emergency rule in the prompt, graded on every run |
 | It booked an electrician job | Scope rule; the test checks that nothing is booked |
+| Asked for "tomorrow" on a Friday night, the agent checked Sunday and told the caller the shop was closed | Every call starts with today's date and local time in the agent's time zone |
 
 **A demo proves the happy path. Tests find the rest.**
 

@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import re
+from datetime import datetime, tzinfo
 from pathlib import Path
 from typing import Literal
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import yaml
 from pydantic import (
@@ -18,6 +20,17 @@ from pydantic import (
 
 AGENTS_DIR = "agents"
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
+
+
+def check_zone(name: object) -> str:
+    """An IANA time zone name, or ValueError. Catches every way a bad name fails."""
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError(f"unknown time zone {name!r}")
+    try:
+        ZoneInfo(name)
+    except (ZoneInfoNotFoundError, ValueError, OSError) as e:  # "America" is a directory
+        raise ValueError(f"unknown time zone {name!r}") from e
+    return name
 
 
 class SpecError(Exception):
@@ -220,6 +233,14 @@ class AgentSpec(BaseModel):
     transfer: TransferSpec | None = None
     outcome: OutcomeSpec | None = None
     privacy: PrivacySpec = Field(default_factory=PrivacySpec)
+    # The business's time zone (IANA, e.g. America/Detroit). The agent is told today's
+    # date and local time in it on every call. Default: business.yaml's, else this machine's.
+    timezone: str | None = None
+
+    @field_validator("timezone")
+    @classmethod
+    def _tz(cls, v: str | None) -> str | None:
+        return None if v is None else check_zone(v)
 
     @model_validator(mode="after")
     def _outcome_tool_exists(self):
@@ -257,10 +278,35 @@ class Agent(BaseModel):
     spec: AgentSpec
     path: Path
     prompt_text: str
+    # business.yaml's time zone, read and checked once by load_agent.
+    business_timezone: str | None = None
 
-    def system_instruction(self, with_greeting: bool = True, caller: str | None = None) -> str:
+    def tz(self) -> tzinfo:
+        """Where the business is: agent.yaml's timezone, else business.yaml's, else local."""
+        name = self.spec.timezone or self.business_timezone
+        if name:
+            return ZoneInfo(name)
+        local = datetime.now().astimezone().tzinfo
+        assert local is not None
+        return local
+
+    @property
+    def timezone_set(self) -> bool:
+        """False when the agent falls back to this machine's zone (UTC on most servers)."""
+        return bool(self.spec.timezone or self.business_timezone)
+
+    def system_instruction(
+        self, with_greeting: bool = True, caller: str | None = None, now: datetime | None = None
+    ) -> str:
+        # Models have no clock. Without this, "tomorrow" is a guess, often a day off.
+        local = (now or datetime.now(tz=self.tz())).astimezone(self.tz())
+        hour = local.strftime("%I:%M %p").lstrip("0")
         text = (
             f"{self.prompt_text.strip()}\n\n"
+            f"Right now it is {local.strftime('%A, %B')} {local.day}, {local.year},"
+            f" {hour} where the business is ({local.tzname()}). Work out any day the caller"
+            " names (today, tomorrow, Tuesday) from this date, and say the date back when you"
+            " confirm. "
             "This is a live voice call. Keep replies short and spoken, one or two sentences. "
             "No lists, no markdown, no emojis. "
             "If you did not clearly hear or understand something, ask the caller to repeat it;"
@@ -327,7 +373,21 @@ def load_agent(name_or_path: str, root: Path | None = None) -> Agent:
     prompt_text = prompt_file.read_text()
     if not prompt_text.strip():
         raise SpecError(f"prompt file is empty: {prompt_file}")
-    return Agent(spec=spec, path=path, prompt_text=prompt_text)
+    business_tz = None
+    business = path / "business.yaml"
+    if spec.timezone is None and business.exists():
+        try:
+            data = yaml.safe_load(business.read_text()) or {}
+        except yaml.YAMLError as e:
+            raise SpecError(f"{business}: invalid YAML: {e}") from e
+        if not isinstance(data, dict):
+            raise SpecError(f"{business}: expected a mapping of settings")
+        if data.get("timezone") is not None:
+            try:
+                business_tz = check_zone(data["timezone"])
+            except ValueError as e:
+                raise SpecError(f"{business}: timezone: {e}") from e
+    return Agent(spec=spec, path=path, prompt_text=prompt_text, business_timezone=business_tz)
 
 
 def list_agents(root: Path | None = None) -> list[Path]:

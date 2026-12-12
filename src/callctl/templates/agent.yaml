@@ -3,6 +3,7 @@ name: {name}
 description: Front desk for Lakeview Plumbing, an example business. Takes messages.
 greeting: Thanks for calling Lakeview Plumbing, this is the front desk. How can I help?
 prompt: prompt.md
+timezone: America/New_York   # where the business is: the agent is told today's date here
 # realtime: one speech-to-speech model. cascaded: speech-to-text, then an LLM, then a voice.
 mode: realtime
 realtime:

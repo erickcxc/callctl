@@ -63,6 +63,11 @@ async def run_session(
     caller: str | None = None,
 ) -> str:
     """Run one conversation to the end. Returns the run id."""
+    if not agent.timezone_set:
+        logger.warning(
+            f"{agent.spec.name}: no timezone set, so the agent is told this machine's date and"
+            " time. On a server that is usually UTC. Set timezone in agent.yaml."
+        )
     services = build_services(agent, caller)
     realtime = agent.spec.mode == "realtime"
     run_id = store.start_run(agent.spec.name, channel, redact=tuple(agent.spec.privacy.redact))
