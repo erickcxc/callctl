@@ -17,3 +17,27 @@ How a call is graded:
 The simulated caller's speech is cached, so a rerun mostly pays for the agent itself.
 
 The bugs these tests caught are in the [README](../README.md#what-the-tests-catch).
+
+## Reading a bad call
+
+A failed scenario says what went wrong. The trace says where. `callctl calls trace` prints one call top to bottom: every turn with its time from the start of the call, the agent's reply latency, and every tool call with its arguments, result and duration. Failed tool calls carry the reason, and the summary points at the first one.
+
+```text
+$ uv run callctl calls trace last
+run 4be1c07d2a90  hvac-desk  sim  completed  30s
+    1.0s  agent  Thanks for calling, how can I help?
+    4.0s  caller Can someone come tomorrow at nine?
+    8.0s  agent  (1.40s) Let me check.
+    9.0s  tool   check_availability({"date": "2026-12-12"})  ok 40ms
+            -> {"windows": []}
+   20.0s  tool   book_appointment({"date": "2026-12-12", "window_start": "09:00"})  FAILED HTTP 409 window_full 500ms
+            -> {"error": "HTTP 409", "body": {"error": "window_full", "open_windows": []}}
+   22.0s  agent  You're all set for nine.
+
+4 turns, 2 tool calls, 1 failed; first failure at 20.0s: book_appointment HTTP 409 window_full
+reply latency avg 1.40s, max 1.40s
+```
+
+This example comes from the tests: a booking that failed while the agent told the caller it worked. `--json` prints the same trace as data, for scripts and agents.
+
+Timing: caller turns are stamped when the caller starts speaking. Agent turns are stamped when the agent finishes, and tool calls when they start. So a goodbye can appear just after the `end_call` it came before.
