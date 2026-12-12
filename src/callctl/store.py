@@ -77,6 +77,7 @@ create table if not exists campaign_contacts (
   last_run_id text,
   usd real not null default 0,
   updated_at text not null,
+  lease_until text,
   primary key (campaign, phone)
 );
 create table if not exists dnc (
@@ -92,6 +93,8 @@ create table if not exists dnc (
 # when it is opened. Append only; never edit a step that has shipped.
 MIGRATIONS: list[str] = [
     "alter table runs add column flags text",  # 1: feature flags in force on the call
+    # 2: until when a contact's call may still be live, so only a dead claim is reclaimed
+    "alter table campaign_contacts add column lease_until text",
 ]
 
 

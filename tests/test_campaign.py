@@ -1,4 +1,5 @@
 import asyncio
+import sqlite3
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -179,27 +180,128 @@ async def test_concurrency_cap(store) -> None:
 
 
 async def test_budget_stops_new_calls(store) -> None:
-    c = _campaign(A, B, C, max_usd=0.5)
+    c = _campaign(A, B, C, max_usd=0.5, call_reserve_usd=0.3)
     script = {p: ["answered"] for p in (A, B, C)}
     out = await run(c, store, _dialer(script), price=lambda _r: 0.3, clock=Clock(WED_10AM))
-    assert out.stopped == "budget" and out.calls == 2
+    # A second call could take spend to 0.6, past the limit, so it never starts.
+    assert out.stopped == "budget" and out.calls == 1
+    assert Book(store).spent("spring") <= 0.5
+
+
+async def test_reserve_holds_budget_for_calls_on_the_line(store) -> None:
+    live = peak = 0
+
+    async def dial(phone: str) -> CallResult:
+        nonlocal live, peak
+        live += 1
+        peak = max(peak, live)
+        await asyncio.sleep(0.01)
+        live -= 1
+        return CallResult("answered", f"run-{phone[-4:]}")
+
+    phones = [f"+1313555{n:04d}" for n in range(300, 306)]
+    c = _campaign(*phones, concurrency=3, max_usd=1.0, call_reserve_usd=0.4)
+    out = await run(c, store, dial, price=lambda _r: 0.4, clock=Clock(WED_10AM))
+    # Three calls at once could cost 1.2: only two are ever on the line, and none after.
+    assert peak == 2 and out.calls == 2 and out.stopped == "budget"
+    assert Book(store).spent("spring") <= 1.0
 
 
 async def test_pause_and_resume_after_crash(store) -> None:
     c = _campaign(A, B)
     book = Book(store)
     book.sync(c, WED_10AM)
-    book.begin("spring", A)  # the process died mid-call
+    # The process died mid-call; its lease ran out at 10:30.
+    assert book.begin("spring", A, WED_10AM + timedelta(minutes=30))
     book.set_paused("spring", True)
-    out = await run(c, store, _dialer({}), price=lambda _r: 0, clock=Clock(WED_10AM))
+    later = Clock(WED_10AM + timedelta(hours=1))
+    out = await run(c, store, _dialer({}), price=lambda _r: 0, clock=later)
     assert out.stopped == "paused" and out.calls == 0
 
     book.set_paused("spring", False)
     called: list[str] = []
     script = {A: ["answered"], B: ["answered"]}
-    await run(c, store, _dialer(script, called), price=lambda _r: 0, clock=Clock(WED_10AM))
+    await run(c, store, _dialer(script, called), price=lambda _r: 0, clock=later)
     assert sorted(called) == [A, B]
     assert book.attempts("spring", A) == 2  # the lost attempt still counts
+
+
+async def test_live_claim_is_never_called_twice(store) -> None:
+    c = _campaign(A, B)
+    book = Book(store)
+    book.sync(c, WED_10AM)
+    # Another scheduler is on the phone with A until 11:00.
+    assert book.begin("spring", A, WED_10AM + timedelta(hours=1))
+    assert not book.begin("spring", A, WED_10AM + timedelta(hours=1))  # claims don't stack
+    called: list[str] = []
+    await run(
+        c, store, _dialer({B: ["answered"]}, called), price=lambda _r: 0, clock=Clock(WED_10AM)
+    )
+    assert called == [B]
+    assert book.attempts("spring", A) == 1
+
+
+async def test_reclaim_respects_max_attempts(store) -> None:
+    c = _campaign(A, max_attempts=1)
+    book = Book(store)
+    book.sync(c, WED_10AM)
+    assert book.begin("spring", A, WED_10AM + timedelta(minutes=30))  # died on its only try
+    called: list[str] = []
+    out = await run(
+        c,
+        store,
+        _dialer({}, called),
+        price=lambda _r: 0,
+        clock=Clock(WED_10AM + timedelta(hours=1)),
+    )
+    assert called == [] and out.stopped == "done"
+    assert book.summary("spring")["results"] == {"interrupted": 1}
+    assert book.attempts("spring", A) == 1
+
+
+async def test_a_result_that_cannot_be_recorded_is_shown_and_not_redialed(store) -> None:
+    lines: list[str] = []
+
+    def price(_rid: str) -> float:
+        raise RuntimeError("pricing table missing")
+
+    c = _campaign(A, B)
+    script = {A: ["answered"], B: ["answered"]}
+    out = await run(c, store, _dialer(script), price=price, clock=Clock(WED_10AM), log=lines.append)
+    assert out.errors == 2 and out.stopped == "done"
+    assert any("could not record the result" in m and "pricing table missing" in m for m in lines)
+    assert Book(store).summary("spring")["status"] == {"failed": 2}
+    assert Book(store).spent("spring") == 2.0  # each unpriced answered call is charged its reserve
+    called: list[str] = []
+    await run(c, store, _dialer({}, called), price=price, clock=Clock(WED_10AM))
+    assert called == []  # the call may have happened, so nobody is called again
+
+
+async def test_a_bug_in_the_scheduler_is_raised_after_live_calls_finish(store, monkeypatch) -> None:
+
+    finished: list[str] = []
+
+    async def dial(phone: str) -> CallResult:
+        await asyncio.sleep(0.01 if phone == A else 0.03)
+        finished.append(phone)
+        return CallResult("answered", "r")
+
+    c = _campaign(A, B, concurrency=2)
+
+    def price(_rid: str) -> float:
+        return 0.0
+
+    book_finish = Book.finish
+
+    def finish(self, name, phone, **kw):
+        if phone == A:
+            raise sqlite3.OperationalError("disk I/O error")
+        return book_finish(self, name, phone, **kw)
+
+    monkeypatch.setattr(Book, "finish", finish)
+    with pytest.raises(sqlite3.OperationalError, match="disk I/O"):
+        await run(c, store, dial, price=price, clock=Clock(WED_10AM))
+    assert sorted(finished) == [A, B]  # B was on the line and was allowed to finish
 
 
 async def test_outcome_tool_marks_converted(store) -> None:
@@ -218,6 +320,129 @@ async def test_outcome_tool_marks_converted(store) -> None:
         clock=Clock(WED_10AM),
     )
     assert Book(store).summary("spring")["results"] == {"converted": 1}
+
+
+async def test_unpriced_calls_still_count_against_the_budget(store) -> None:
+    def price(_rid: str) -> float:
+        raise RuntimeError("pricing table missing")
+
+    phones = [f"+1313555{n:04d}" for n in range(400, 405)]
+    c = _campaign(*phones, max_usd=1.0, call_reserve_usd=0.5)
+    script = {p: ["answered"] for p in phones}
+    out = await run(c, store, _dialer(script), price=price, clock=Clock(WED_10AM))
+    assert out.calls == 2 and out.stopped == "budget"
+
+
+async def test_another_schedulers_live_call_holds_budget_and_is_waited_for(store, tmp_path) -> None:
+    c = _campaign(A, B, max_usd=1.0, call_reserve_usd=0.6)
+    other = Store(tmp_path)  # a second process on the same database
+    Book(other).sync(c, WED_10AM)
+    ends = WED_10AM + timedelta(minutes=20)
+    assert Book(other).begin("spring", A, ends)
+    called: list[str] = []
+    out = await run(
+        c, store, _dialer({B: ["answered"]}, called), price=lambda _r: 0.6, clock=Clock(WED_10AM)
+    )
+    # A's call holds 0.6 of the 1.0 limit, so B can't start; the run waits for A's lease.
+    assert called == [] and out.stopped == "waiting" and out.next_at == ends
+    other.close()
+
+
+async def test_held_contact_means_waiting_not_done(store, tmp_path) -> None:
+    c = _campaign(A)
+    other = Store(tmp_path)
+    Book(other).sync(c, WED_10AM)
+    ends = WED_10AM + timedelta(minutes=20)
+    assert Book(other).begin("spring", A, ends)
+    out = await run(c, store, _dialer({}), price=lambda _r: 0, clock=Clock(WED_10AM))
+    assert out.stopped == "waiting" and out.next_at == ends
+    other.close()
+
+
+def test_a_lost_claim_cannot_record_over_a_new_one(store) -> None:
+    c = _campaign(A, max_attempts=3)
+    book = Book(store)
+    book.sync(c, WED_10AM)
+    stale = book.begin("spring", A, WED_10AM + timedelta(minutes=10))
+    book.sync(c, WED_10AM + timedelta(minutes=30))  # its lease ran out: reclaimed
+    fresh = book.begin("spring", A, WED_10AM + timedelta(hours=1))
+    assert stale and fresh and stale != fresh
+    late = dict(status="done", result="answered", run_id="r", usd=0.0)
+    assert not book.finish("spring", A, claim=stale, **late)
+    assert book.finish("spring", A, claim=fresh, **late)
+
+
+async def test_a_billed_call_counts_even_when_its_claim_was_lost(store) -> None:
+    c = _campaign(A, max_attempts=3)
+
+    async def dial(phone: str) -> CallResult:
+        # While this call is live, its lease runs out and another run takes the contact.
+        other = Book(store)
+        other.sync(c, WED_10AM + timedelta(hours=3))
+        assert other.begin("spring", A, WED_10AM + timedelta(hours=4))
+        return CallResult("answered", "r")
+
+    lines: list[str] = []
+    await run(
+        c,
+        store,
+        dial,
+        price=lambda _r: 0.25,
+        clock=Clock(WED_10AM),
+        lease=timedelta(minutes=5),
+        log=lines.append,
+    )
+    assert Book(store).spent("spring") == 0.25
+    assert any("lease had run out" in m for m in lines)
+
+
+async def test_an_error_while_draining_live_calls_is_raised(store, monkeypatch) -> None:
+    book_finish = Book.finish
+
+    async def dial(phone: str) -> CallResult:
+        if phone == A:
+            return CallResult("no-answer")
+        await asyncio.sleep(0.02)  # B is still on the line when the campaign is paused
+        return CallResult("answered", "r")
+
+    def finish(self, name, phone, **kw):
+        if phone == A:
+            self.db.execute("update campaigns set paused = 1")
+            self.db.commit()
+            return book_finish(self, name, phone, **kw)
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(Book, "finish", finish)
+    with pytest.raises(sqlite3.OperationalError, match="disk I/O"):
+        await run(
+            _campaign(A, B, concurrency=2), store, dial, price=lambda _r: 0, clock=Clock(WED_10AM)
+        )
+
+
+def test_reserve_cannot_exceed_the_limit() -> None:
+    with pytest.raises(ValidationError, match="call_reserve_usd"):
+        CampaignSpec(name="spring", agent="front-desk", max_usd=0.5)
+
+
+def test_zone_directory_is_rejected(tmp_path) -> None:
+    with pytest.raises(ValidationError, match="time zone"):
+        CampaignSpec(name="spring", agent="front-desk", timezone="America")
+    f = tmp_path / "contacts.csv"
+    f.write_text("phone_number,timezone\n3135550101,America\n")
+    contacts, rejected = load_contacts(f, NY)
+    assert contacts == [] and "time zone" in rejected[0]
+
+
+def test_opens_a_campaign_database_made_before_leases(tmp_path) -> None:
+    store = Store(tmp_path)
+    store.db.execute("alter table campaign_contacts drop column lease_until")
+    store.db.execute("pragma user_version = 1")
+    store.db.commit()
+    store.close()
+    store = Store(tmp_path)
+    cols = {r[1] for r in store.db.execute("pragma table_info(campaign_contacts)")}
+    assert "lease_until" in cols
+    store.close()
 
 
 def test_plan_lists_due_and_later(store) -> None:
