@@ -135,3 +135,16 @@ def test_unfinished_call_still_traces(project):
     t = trace.build(store, run_id)
     assert t["summary"]["duration_s"] is None
     assert t["events"][0]["text"] == "hello?"
+
+
+def test_summary_counts_replies_with_no_recorded_turn(bad_call):
+    store, run_id = bad_call
+    # A 6.2s pause whose reply produced no transcript, then the next agent turn.
+    with store.db:
+        store.db.execute(
+            "insert into latency (run_id, idx, kind, seconds, at) values (?, 1, 'turn', 6.2, ?)",
+            (run_id, at(7.5)),
+        )
+    s = trace.build(store, run_id)["summary"]
+    assert s["max_reply_latency_s"] == 6.2
+    assert s["avg_reply_latency_s"] == 3.8

@@ -70,6 +70,7 @@ def build(store: Store, run_ref: str) -> dict:
     events.sort(key=lambda e: e["t"])
 
     # Reply latency belongs to the agent turn that followed it.
+    measured = [x["seconds"] for x in store.latencies(run.id) if x["kind"] == "turn"]
     pending = [(_t(x["at"]), x["seconds"]) for x in store.latencies(run.id) if x["kind"] == "turn"]
     for e in events:
         if e["type"] == "turn" and e["role"] == "agent":
@@ -81,7 +82,9 @@ def build(store: Store, run_ref: str) -> dict:
 
     tools = [e for e in events if e["type"] == "tool"]
     failed = [e for e in tools if not e["ok"]]
-    latencies = [e["reply_latency_s"] for e in events if "reply_latency_s" in e]
+    # The summary counts every measured reply, including ones with no recorded agent turn
+    # (an empty reply, or a call cut off mid-reply): those can be the slowest pauses.
+    latencies = [round(x, 2) for x in measured]
     ended = run.ended_at and round((_t(run.ended_at) - start).total_seconds(), 2)
     summary: dict[str, Any] = {
         "duration_s": ended or None,
