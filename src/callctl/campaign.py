@@ -8,7 +8,12 @@ Rules the scheduler enforces on every dial, not just at start:
 - Calling hours in the contact's own time zone, inside 08:00-21:00 (the TCPA limit).
 - A shared do-not-call list across every campaign.
 - A concurrency cap, a retry delay and a maximum number of attempts per contact.
-- A spending cap: no new call starts once the campaign has spent max_usd.
+- A spending limit: a call starts only if the spend so far, plus a reserve of
+  call_reserve_usd for every call on the line (this one included), stays within max_usd.
+- A lease on every call: a contact is claimed with a conditional update and held until its
+  lease runs out, and only the claim's holder can record the result. As long as the lease
+  outlasts the call, a second scheduler, or a restart while a call may still be live,
+  doesn't dial the same contact twice.
 
 The dialer is injected, so the scheduler is tested without a network or a carrier.
 """
@@ -24,12 +29,12 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, time, timedelta
 from pathlib import Path
 from typing import Literal
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+from zoneinfo import ZoneInfo
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
-from callctl.spec import E164_RE, NAME_RE, SpecError
+from callctl.spec import E164_RE, NAME_RE, SpecError, check_zone
 from callctl.store import Store, now
 
 CAMPAIGNS_DIR = "campaigns"
@@ -71,6 +76,15 @@ class CampaignSpec(BaseModel):
     max_attempts: int = Field(2, ge=1, le=5)
     retry_after_minutes: int = Field(120, ge=10)
     max_usd: float = Field(5.0, gt=0)
+    # Held back for each call on the line, so concurrent calls can't jointly pass max_usd.
+    # Set it to what your longest call costs.
+    call_reserve_usd: float = Field(1.0, gt=0)
+
+    @model_validator(mode="after")
+    def _reserve_fits(self) -> CampaignSpec:
+        if self.call_reserve_usd > self.max_usd:
+            raise ValueError("call_reserve_usd can't be more than max_usd, or no call starts")
+        return self
 
     @field_validator("name")
     @classmethod
@@ -82,7 +96,7 @@ class CampaignSpec(BaseModel):
     @field_validator("timezone")
     @classmethod
     def _tz(cls, v: str) -> str:
-        return _zone(v)
+        return check_zone(v)
 
     @field_validator("from_number")
     @classmethod
@@ -105,14 +119,6 @@ class Campaign:
     path: Path
     contacts: list[Contact]
     rejected: list[str]
-
-
-def _zone(name: str) -> str:
-    try:
-        ZoneInfo(name)
-    except (ZoneInfoNotFoundError, ValueError) as e:
-        raise ValueError(f"unknown time zone {name!r}") from e
-    return name
 
 
 def mask(phone: str) -> str:
@@ -153,7 +159,7 @@ def load_contacts(path: Path, default_tz: str) -> tuple[list[Contact], list[str]
                 continue
             tz = (row.get("timezone") or "").strip() or default_tz
             try:
-                _zone(tz)
+                check_zone(tz)
             except ValueError as e:
                 rejected.append(f"line {line}: {e}")
                 continue
@@ -253,11 +259,22 @@ class Book:
                 " and phone in (select phone from dnc)",
                 (now(), c.spec.name),
             )
-            # A crash mid-call leaves rows in_progress; the attempt already counts.
+            # A crash mid-call leaves rows in_progress; the attempt already counts. Only a
+            # claim whose lease ran out is reclaimed: a live one may be on the phone right now.
+            # A contact with no attempts left fails instead of getting one more call.
+            dead = (
+                " where campaign = ? and status = 'in_progress'"
+                " and (lease_until is null or lease_until <= ?)"
+            )
             self.db.execute(
-                "update campaign_contacts set status = 'pending', updated_at = ?"
-                " where campaign = ? and status = 'in_progress'",
-                (now(), c.spec.name),
+                "update campaign_contacts set status = 'failed', last_result = 'interrupted',"
+                " lease_until = null, updated_at = ?" + dead + " and attempts >= ?",
+                (now(), c.spec.name, first, c.spec.max_attempts),
+            )
+            self.db.execute(
+                "update campaign_contacts set status = 'pending', lease_until = null,"
+                " updated_at = ?" + dead,
+                (now(), c.spec.name, first),
             )
 
     def set_paused(self, name: str, paused: bool) -> None:
@@ -280,13 +297,35 @@ class Book:
         ).fetchall()
         return [{"phone": p, "tz": t, "next_at": n, "attempts": a} for p, t, n, a in rows]
 
-    def begin(self, name: str, phone: str) -> None:
+    def begin(self, name: str, phone: str, until: datetime) -> str | None:
+        """Claim a pending contact until `until` and return the claim, or None if another
+        scheduler got it first. Only the holder of the claim can record the call's result."""
+        claim = _ts(until)
+        with self.db:
+            cur = self.db.execute(
+                "update campaign_contacts set status = 'in_progress', attempts = attempts + 1,"
+                " lease_until = ?, updated_at = ?"
+                " where campaign = ? and phone = ? and status = 'pending'",
+                (claim, now(), name, phone),
+            )
+        return claim if cur.rowcount == 1 else None
+
+    def charge(self, name: str, phone: str, usd: float) -> None:
+        """Add a cost whoever holds the contact: a billed call always counts against max_usd."""
         with self.db:
             self.db.execute(
-                "update campaign_contacts set status = 'in_progress', attempts = attempts + 1,"
-                " updated_at = ? where campaign = ? and phone = ?",
-                (now(), name, phone),
+                "update campaign_contacts set usd = usd + ? where campaign = ? and phone = ?",
+                (usd, name, phone),
             )
+
+    def live(self, name: str, at: datetime) -> list[str]:
+        """Lease ends of calls that may be on the line now, from any scheduler, soonest first."""
+        rows = self.db.execute(
+            "select lease_until from campaign_contacts where status = 'in_progress'"
+            " and lease_until > ? and campaign = ? order by lease_until",
+            (_ts(at), name),
+        ).fetchall()
+        return [r[0] for r in rows]
 
     def finish(
         self,
@@ -297,15 +336,22 @@ class Book:
         result: str,
         run_id: str | None,
         usd: float,
+        claim: str | None,
         next_at: str | None = None,
-    ) -> None:
+    ) -> bool:
+        """Record a result. With a claim, only while that claim still holds the contact;
+        without one, only if the contact is pending. False if someone else holds it now."""
+        guard = "status = 'in_progress' and lease_until = ?" if claim else "status = 'pending'"
         with self.db:
-            self.db.execute(
+            cur = self.db.execute(
                 "update campaign_contacts set status = ?, last_result = ?,"
-                " last_run_id = coalesce(?, last_run_id), usd = usd + ?,"
-                " next_at = coalesce(?, next_at), updated_at = ? where campaign = ? and phone = ?",
-                (status, result, run_id, usd, next_at, now(), name, phone),
+                " last_run_id = coalesce(?, last_run_id), usd = usd + ?, lease_until = null,"
+                " next_at = coalesce(?, next_at), updated_at = ?"
+                " where campaign = ? and phone = ? and " + guard,
+                (status, result, run_id, usd, next_at, now(), name, phone)
+                + ((claim,) if claim else ()),
             )
+        return cur.rowcount == 1
 
     def attempts(self, name: str, phone: str) -> int:
         (n,) = self.db.execute(
@@ -394,6 +440,7 @@ class Outcome:
     stopped: str  # done, waiting, paused, budget
     calls: int
     next_at: datetime | None = None
+    errors: int = 0  # calls whose result could not be recorded
 
 
 async def run(
@@ -405,20 +452,49 @@ async def run(
     outcome_tool: str | None = None,
     clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     log: Callable[[str], None] = lambda _m: None,
+    lease: timedelta = timedelta(minutes=70),
 ) -> Outcome:
-    """Call every due contact under the campaign's rules; return why it stopped."""
+    """Call every due contact under the campaign's rules; return why it stopped.
+
+    `lease` must outlast the longest call, setup and status callbacks included: a contact
+    whose run died is called again only after its lease runs out. An error the scheduler
+    can't record is raised once the calls already on the line have finished.
+    """
     book = Book(store)
     book.sync(c, clock())
     name, spec = c.spec.name, c.spec
     in_flight: set[asyncio.Task] = set()
-    calls = 0
+    calls = errors = 0
 
-    async def call(phone: str) -> None:
+    async def call(phone: str, claim: str) -> None:
+        nonlocal errors
         try:
             res = await dial(phone)
         except Exception as e:  # a carrier error is a failed attempt, not a crash
             log(f"{mask(phone)}: dial error: {e}")
             res = CallResult("failed")
+        try:
+            message = settle(phone, claim, res)
+        except Exception as e:
+            # The call may have happened: mark it failed rather than retry it, and charge the
+            # reserve for an answered call so an unpriced call still counts against max_usd.
+            errors += 1
+            usd = spec.call_reserve_usd if res.status == "answered" else 0.0
+            if not book.finish(
+                name,
+                phone,
+                status="failed",
+                result="error",
+                run_id=res.run_id,
+                usd=usd,
+                claim=claim,
+            ):
+                book.charge(name, phone, usd)
+            message = f"{mask(phone)}: could not record the result: {e!r}"
+        log(message)
+
+    def settle(phone: str, claim: str, res: CallResult) -> str:
+        """Record one call's result; return the line to log."""
         if res.status == "answered":
             usd = price(res.run_id) if res.run_id else 0.0
             result = "answered"
@@ -428,47 +504,89 @@ async def run(
                 and any(t["name"] == outcome_tool and t["ok"] for t in store.tool_calls(res.run_id))
             ):
                 result = "converted"
-            book.finish(name, phone, status="done", result=result, run_id=res.run_id, usd=usd)
-            log(f"{mask(phone)}: {result} (${usd:.4f})")
-            return
-        if book.attempts(name, phone) >= spec.max_attempts:
-            book.finish(name, phone, status="failed", result=res.status, run_id=None, usd=0)
-            log(f"{mask(phone)}: {res.status}, no attempts left")
-            return
-        retry = clock() + timedelta(minutes=spec.retry_after_minutes)
-        book.finish(
+            status, line, next_at = "done", f"{result} (${usd:.4f})", None
+        elif book.attempts(name, phone) >= spec.max_attempts:
+            usd, result, status, next_at = 0.0, res.status, "failed", None
+            line = f"{res.status}, no attempts left"
+        else:
+            retry = _ts(clock() + timedelta(minutes=spec.retry_after_minutes))
+            usd, result, status, next_at = 0.0, res.status, "pending", retry
+            line = f"{res.status}, retry after {retry}"
+        kept = book.finish(
             name,
             phone,
-            status="pending",
-            result=res.status,
-            run_id=None,
-            usd=0,
-            next_at=_ts(retry),
+            status=status,
+            result=result,
+            run_id=res.run_id if status == "done" else None,
+            usd=usd,
+            claim=claim,
+            next_at=next_at,
         )
-        log(f"{mask(phone)}: {res.status}, retry after {_ts(retry)}")
+        if not kept:  # the lease ran out mid-call and another scheduler holds the contact now
+            book.charge(name, phone, usd)  # the call was still billed
+            return f"{mask(phone)}: {line}, not recorded: the contact's lease had run out"
+        return f"{mask(phone)}: {line}"
+
+    def affordable() -> bool:
+        # Every call on the line holds a reserve, this scheduler's and any other's.
+        reserved = spec.call_reserve_usd * (len(book.live(name, clock())) + 1)
+        return book.spent(name) + reserved <= spec.max_usd + 1e-9
 
     stopped = "done"
+    failure: BaseException | None = None
     while True:
         if book.paused(name):
             stopped = "paused"
             break
-        if book.spent(name) >= spec.max_usd:
-            stopped = "budget"
-            break
         p = plan(c, book, clock())
         free = spec.concurrency - len(in_flight)
+        over_budget = False
         for phone in p.due[:free]:
             if book.on_dnc(phone):  # added while the campaign was running
-                book.finish(name, phone, status="skipped", result="do-not-call", run_id=None, usd=0)
+                book.finish(
+                    name,
+                    phone,
+                    status="skipped",
+                    result="do-not-call",
+                    run_id=None,
+                    usd=0,
+                    claim=None,
+                )
+                continue
+            if not affordable():
+                over_budget = True
+                break
+            # Claimed before the task runs, so the next plan, or another scheduler, skips it.
+            claim = book.begin(name, phone, clock() + lease)
+            if claim is None:
                 continue
             calls += 1
-            book.begin(name, phone)  # before the task runs, so the next plan skips it
-            in_flight.add(asyncio.create_task(call(phone)))
+            in_flight.add(asyncio.create_task(call(phone, claim)))
         if not in_flight:
-            stopped = "waiting" if p.later else "done"
+            # Contacts held by another scheduler's live lease aren't done: wait for them.
+            # With nothing of ours on the line, any live lease is another run's; when it ends
+            # its reserve frees up, so that is waiting too, not a spent budget.
+            held = bool(book.live(name, clock()))
+            if held:
+                stopped = "waiting"
+            elif over_budget:
+                stopped = "budget"
+            else:
+                stopped = "waiting" if p.later else "done"
             break
-        _done, in_flight = await asyncio.wait(in_flight, return_when=asyncio.FIRST_COMPLETED)
-    if in_flight:  # paused or over budget: let calls already on the line finish
-        await asyncio.wait(in_flight)
-    later = plan(c, book, clock()).later
-    return Outcome(stopped, calls, later[0][1] if later else None)
+        done, in_flight = await asyncio.wait(in_flight, return_when=asyncio.FIRST_COMPLETED)
+        failure = _first_error(done)
+        if failure:
+            break
+    if in_flight:  # paused, over budget or failing: let calls already on the line finish
+        done, _ = await asyncio.wait(in_flight)
+        failure = failure or _first_error(done)
+    if failure:
+        raise failure
+    times = [t for _, t in plan(c, book, clock()).later]
+    times += [datetime.fromisoformat(t) for t in book.live(name, clock())]
+    return Outcome(stopped, calls, min(times) if times else None, errors)
+
+
+def _first_error(tasks: set[asyncio.Task]) -> BaseException | None:
+    return next((e for t in tasks if (e := t.exception()) is not None), None)

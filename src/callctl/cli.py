@@ -845,7 +845,8 @@ window:                    # local time for each contact, inside 08:00-21:00 (TC
 concurrency: 1             # calls on the line at once
 max_attempts: 2            # busy and no-answer are retried
 retry_after_minutes: 120
-max_usd: 5.0               # no new call starts once the campaign has spent this
+max_usd: 5.0               # spending limit for the whole campaign
+call_reserve_usd: 1.0      # held back per call on the line; set to your longest call's cost
 """
 
 
@@ -974,7 +975,7 @@ def campaigns_start(
 ) -> None:
     """Run the campaign: call every due contact under its rules. Real calls are billed."""
     import asyncio
-    from datetime import UTC, datetime
+    from datetime import UTC, datetime, timedelta
 
     from callctl.campaign import UNANSWERED, Book, CallResult, mask, plan, run
     from callctl.cost import price_run
@@ -994,7 +995,9 @@ def campaigns_start(
     )
     if p.later:
         typer.echo(f"  next outside-hours contact opens at {p.later[0][1].isoformat()}")
-    if dry_run or not p.due:
+    # With --wait, stay up for contacts that open later or are held by a call still live.
+    later_work = wait and (p.later or book.live(name, datetime.now(UTC)))
+    if dry_run or not (p.due or later_work):
         for phone in p.due:
             typer.echo(f"  would call {mask(phone)}")
         store.close()
@@ -1009,7 +1012,8 @@ def campaigns_start(
     if not yes:
         typer.confirm(
             f"Place up to {len(p.due)} real calls now (the carrier bills them; "
-            f"spend stops at ${c.spec.max_usd:.2f}). Only call people who agreed to be called. "
+            f"each call holds ${c.spec.call_reserve_usd:.2f} of the ${c.spec.max_usd:.2f} limit). "
+            "Only call people who agreed to be called. "
             "Go?",
             abort=True,
         )
@@ -1078,8 +1082,13 @@ def campaigns_start(
                     price=lambda rid: price_run(store, rid)["usd"],
                     outcome_tool=outcome_tool,
                     log=typer.echo,
+                    # Outlasts place(): the 15s dial request, the longest call and its 180s
+                    # wait, with room to spare, so a restart doesn't reclaim a live call.
+                    lease=timedelta(seconds=agent.spec.end_call.max_duration_secs + 600),
                 )
                 typer.echo(f"stopped: {out.stopped} after {out.calls} calls")
+                if out.errors:
+                    typer.echo(f"{out.errors} results could not be recorded; marked failed")
                 if not (wait and out.stopped == "waiting" and out.next_at):
                     break
                 pause_s = max(1.0, (out.next_at - datetime.now(UTC)).total_seconds())
@@ -1099,7 +1108,11 @@ def campaigns_start(
     except (TunnelError, TelephonyError) as e:
         _fail(str(e))
     except KeyboardInterrupt:
-        typer.echo("interrupted; run start again to resume")
+        typer.echo(
+            "interrupted; run start again to resume. Contacts whose call was cut off are held "
+            f"for {(agent.spec.end_call.max_duration_secs + 600) // 60} minutes in case the call "
+            "is still live."
+        )
     finally:
         s = book.summary(name)
         counts = ", ".join(f"{k} {v}" for k, v in s["status"].items())
