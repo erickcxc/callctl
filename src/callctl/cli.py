@@ -265,9 +265,15 @@ def agents_serve(
     tunnel_: bool = typer.Option(
         False, "--tunnel", help="Open a public URL (cloudflared, else ngrok)."
     ),
+    browser: bool = typer.Option(
+        False,
+        "--browser",
+        help="Also serve browser calls on the public URL. They have no login: anyone with the"
+        " URL can talk to the agent and spend on its models.",
+    ),
     flag: list[str] = FlagOpt,
 ) -> None:
-    """Answer phone calls (and browser calls). Prints the URL to set on your number."""
+    """Answer phone calls. Prints the URL to set on your number."""
     import uvicorn
 
     from callctl.server import create_app
@@ -287,8 +293,10 @@ def agents_serve(
             )
             typer.echo(f"  POST {url.rstrip('/')}/twilio/voice")
             typer.echo("callctl does not change your number's settings. Ctrl+C to stop.")
+            if browser:
+                typer.echo(f"browser calls are open to anyone with {url.rstrip('/')}/client/")
             uvicorn.run(
-                create_app(agent, store, public_url=url),
+                create_app(agent, store, public_url=url, browser=browser),
                 host=host,
                 port=port,
                 log_level="warning",
