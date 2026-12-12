@@ -22,6 +22,17 @@ AGENTS_DIR = "agents"
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
 
 
+def check_zone(name: object) -> str:
+    """An IANA time zone name, or ValueError. Catches every way a bad name fails."""
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError(f"unknown time zone {name!r}")
+    try:
+        ZoneInfo(name)
+    except (ZoneInfoNotFoundError, ValueError, OSError) as e:  # "America" is a directory
+        raise ValueError(f"unknown time zone {name!r}") from e
+    return name
+
+
 class SpecError(Exception):
     """An agent spec that cannot be loaded or does not validate."""
 
@@ -229,12 +240,7 @@ class AgentSpec(BaseModel):
     @field_validator("timezone")
     @classmethod
     def _tz(cls, v: str | None) -> str | None:
-        if v is not None:
-            try:
-                ZoneInfo(v)
-            except (ZoneInfoNotFoundError, ValueError) as e:
-                raise ValueError(f"unknown time zone {v!r}") from e
-        return v
+        return None if v is None else check_zone(v)
 
     @model_validator(mode="after")
     def _outcome_tool_exists(self):
@@ -272,18 +278,22 @@ class Agent(BaseModel):
     spec: AgentSpec
     path: Path
     prompt_text: str
+    # business.yaml's time zone, read and checked once by load_agent.
+    business_timezone: str | None = None
 
     def tz(self) -> tzinfo:
         """Where the business is: agent.yaml's timezone, else business.yaml's, else local."""
-        name = self.spec.timezone
-        business = self.path / "business.yaml"
-        if name is None and business.exists():
-            name = (yaml.safe_load(business.read_text()) or {}).get("timezone")
+        name = self.spec.timezone or self.business_timezone
         if name:
             return ZoneInfo(name)
         local = datetime.now().astimezone().tzinfo
         assert local is not None
         return local
+
+    @property
+    def timezone_set(self) -> bool:
+        """False when the agent falls back to this machine's zone (UTC on most servers)."""
+        return bool(self.spec.timezone or self.business_timezone)
 
     def system_instruction(
         self, with_greeting: bool = True, caller: str | None = None, now: datetime | None = None
@@ -363,7 +373,21 @@ def load_agent(name_or_path: str, root: Path | None = None) -> Agent:
     prompt_text = prompt_file.read_text()
     if not prompt_text.strip():
         raise SpecError(f"prompt file is empty: {prompt_file}")
-    return Agent(spec=spec, path=path, prompt_text=prompt_text)
+    business_tz = None
+    business = path / "business.yaml"
+    if spec.timezone is None and business.exists():
+        try:
+            data = yaml.safe_load(business.read_text()) or {}
+        except yaml.YAMLError as e:
+            raise SpecError(f"{business}: invalid YAML: {e}") from e
+        if not isinstance(data, dict):
+            raise SpecError(f"{business}: expected a mapping of settings")
+        if data.get("timezone") is not None:
+            try:
+                business_tz = check_zone(data["timezone"])
+            except ValueError as e:
+                raise SpecError(f"{business}: timezone: {e}") from e
+    return Agent(spec=spec, path=path, prompt_text=prompt_text, business_timezone=business_tz)
 
 
 def list_agents(root: Path | None = None) -> list[Path]:

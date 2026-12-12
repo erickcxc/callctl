@@ -161,6 +161,12 @@ def agents_validate(name: str, as_json: bool = JsonOpt) -> None:
         text += f"\n  tools: {', '.join(tools)}"
     if unset:
         text += f"\n  not set (needed at call time): {', '.join(unset)}"
+    data["timezone"] = a.spec.timezone or a.business_timezone
+    if not data["timezone"]:
+        text += (
+            "\n  no timezone: the agent is told this machine's date and time"
+            " (UTC on most servers); set timezone in agent.yaml"
+        )
     _out(data, as_json, text)
 
 
