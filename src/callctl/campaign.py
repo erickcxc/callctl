@@ -38,8 +38,8 @@ from callctl.spec import E164_RE, NAME_RE, SpecError, check_zone
 from callctl.store import Store, now
 
 CAMPAIGNS_DIR = "campaigns"
-DAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 Day = Literal["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
+DAYS: tuple[Day, ...] = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 # Federal calling hours (TCPA, 47 CFR 64.1200(c)(1)): no calls before 8am or after 9pm local.
 EARLIEST = time(8, 0)
 LATEST = time(21, 0)

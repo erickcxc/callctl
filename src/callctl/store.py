@@ -317,15 +317,15 @@ class Store:
             if not rows:
                 raise KeyError("no runs yet")
             return rows[0]
-        rows = self._db.execute(
+        found = self._db.execute(
             "select id, agent, channel, started_at, ended_at, status from runs where id like ?",
             (run_ref + "%",),
         ).fetchall()
-        if not rows:
+        if not found:
             raise KeyError(f"no run matches {run_ref!r}")
-        if len(rows) > 1:
-            raise KeyError(f"{run_ref!r} matches {len(rows)} runs, use more characters")
-        return Run(*rows[0])
+        if len(found) > 1:
+            raise KeyError(f"{run_ref!r} matches {len(found)} runs, use more characters")
+        return Run(*found[0])
 
     def turns(self, run_id: str) -> list[dict]:
         rows = self._db.execute(

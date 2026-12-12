@@ -18,6 +18,8 @@ from pydantic import (
     model_validator,
 )
 
+from callctl.providers import Kind, names
+
 AGENTS_DIR = "agents"
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
 
@@ -38,8 +40,6 @@ class SpecError(Exception):
 
 
 def _check_provider(name: str, kind: str) -> str:
-    from callctl.providers import names
-
     allowed = names(kind)  # type: ignore[arg-type]
     if name not in allowed:
         raise ValueError(f"unknown {kind} provider {name!r}; use one of: {', '.join(allowed)}")
@@ -248,7 +248,7 @@ class McpServerSpec(BaseModel):
 
     @model_validator(mode="after")
     def _one_of(self) -> McpServerSpec:
-        if (self.url is None) == (self.command is None):
+        if bool(self.url) == bool(self.command):
             raise ValueError("set exactly one of url or command")
         return self
 
@@ -446,7 +446,7 @@ class Agent(BaseModel):
             text += f" Call transfer_call when {self.spec.transfer.when}."
         return text
 
-    def providers(self) -> list[tuple[str, str]]:
+    def providers(self) -> list[tuple[Kind, str]]:
         """(kind, provider name) pairs this agent uses in its current mode."""
         if self.spec.mode == "realtime":
             return [("realtime", self.spec.realtime.provider)]

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from typing import Any
 
 from loguru import logger
 from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema
@@ -93,6 +94,7 @@ async def run_session(
         raise EngineError(f"tools: {e}") from e
     tools = ToolsSchema(standard_tools=schemas) if schemas else None
 
+    messages: list[Any]
     if realtime:
         # The realtime model speaks the greeting itself (it is in the system instruction).
         messages = [{"role": "user", "content": CONNECTED}]

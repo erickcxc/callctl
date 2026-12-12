@@ -10,6 +10,7 @@ import time
 import webbrowser
 from importlib import resources
 from pathlib import Path
+from typing import NoReturn
 
 import typer
 from dotenv import load_dotenv
@@ -53,7 +54,7 @@ FlagOpt = typer.Option(
 StubOutOpt = typer.Option(Path(".callctl/stub.jsonl"), help="Append every request here.")
 
 
-def _fail(msg: str, code: int = 1) -> None:
+def _fail(msg: str, code: int = 1) -> NoReturn:
     typer.echo(f"error: {msg}", err=True)
     raise typer.Exit(code)
 
@@ -334,9 +335,10 @@ def agents_call(
     agent = _load_ready(name, flag)
     _phone_ready()
     from_ = from_ or os.environ.get("TWILIO_PHONE_NUMBER")
-    for label, num in (("--to", to), ("--from", from_)):
-        if not num or not E164_RE.match(num):
-            _fail(f"{label} must be E.164, e.g. +13135550100")
+    if not E164_RE.match(to):
+        _fail("--to must be E.164, e.g. +13135550100")
+    if not from_ or not E164_RE.match(from_):
+        _fail("--from must be E.164, e.g. +13135550100")
     store = Store()
     done: dict = {}
 
@@ -763,14 +765,14 @@ def cost_summary(
         for k, v in groups.items()
     ]
     lines = []
-    for r in rows:
+    for row in rows:
         line = (
-            f"{r['group']:<52}{r['calls']:>4} calls {r['minutes']:>7.1f} min  ${r['usd']:.4f}"
-            f"  {fmt_rates(r)}"
+            f"{row['group']:<52}{row['calls']:>4} calls {row['minutes']:>7.1f} min"
+            f"  ${row['usd']:.4f}  {fmt_rates(row)}"
         )
-        if r["outcome"]:
-            per = f"${r['usd_per_outcome']:.4f}" if r["usd_per_outcome"] else "n/a"
-            line += f"\n{'':<52}{r['outcomes']:>4} {r['outcome']}s, {per} per {r['outcome']}"
+        if row["outcome"]:
+            per = f"${row['usd_per_outcome']:.4f}" if row["usd_per_outcome"] else "n/a"
+            line += f"\n{'':<52}{row['outcomes']:>4} {row['outcome']}s, {per} per {row['outcome']}"
         lines.append(line)
     text = "\n".join(lines)
     if skipped:
