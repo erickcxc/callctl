@@ -62,7 +62,7 @@ Greet the caller warmly and give the business name.
 <!-- end -->
 ```
 
-Code reads a flag with `agent.flag("short_greeting")`. A flag that isn't declared fails when the agent loads, in the prompt or on the command line, so a typo can't silently read as off. Set flags per run without editing the file:
+Marker lines and dropped sections are cut out whole, so with every flag at its old setting the model gets the prompt exactly as it was before the flag was added. Code reads a flag with `agent.flag("short_greeting")`. A flag that isn't declared fails when the agent loads, in the prompt or on the command line, so a typo can't silently read as off. Set flags per run without editing the file:
 
 ```bash
 uv run callctl test my-agent --flag short_greeting=off   # the old behavior

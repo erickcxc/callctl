@@ -147,8 +147,57 @@ def test_prompt_without_flags_is_unchanged():
 
 def test_author_spacing_outside_flagged_sections_is_kept():
     prompt = "Intro.\n\n\n\nKeep this gap.\n<!-- if f -->\nOn.\n<!-- end -->\nTail."
-    assert render_prompt(prompt, {"f": False}) == "Intro.\n\n\n\nKeep this gap.\n\nTail."
-    assert render_prompt(prompt, {"f": True}) == "Intro.\n\n\n\nKeep this gap.\n\nOn.\n\nTail."
+    assert render_prompt(prompt, {"f": False}) == "Intro.\n\n\n\nKeep this gap.\nTail."
+    assert render_prompt(prompt, {"f": True}) == "Intro.\n\n\n\nKeep this gap.\nOn.\nTail."
+
+
+LIST = """Rules:
+- Never quote prices.
+<!-- if not new_close -->
+- Then say goodbye.
+<!-- end -->
+<!-- if new_close -->
+- Say goodbye, then call end_call.
+<!-- end -->
+- Be kind."""
+
+
+def test_flagged_list_items_stay_in_the_list():
+    off = render_prompt(LIST, {"new_close": False})
+    on = render_prompt(LIST, {"new_close": True})
+    assert off == "Rules:\n- Never quote prices.\n- Then say goodbye.\n- Be kind."
+    assert on == "Rules:\n- Never quote prices.\n- Say goodbye, then call end_call.\n- Be kind."
+
+
+def test_flag_off_matches_the_prompt_before_the_flag_was_added():
+    before = "Rules:\n- Never quote prices.\n- Then say goodbye.\n- Be kind."
+    assert render_prompt(LIST, {"new_close": False}) == before
+
+
+def test_inline_markers_are_removed_without_touching_the_line():
+    prompt = "Say hi<!-- if f --> warmly<!-- end -->."
+    assert render_prompt(prompt, {"f": True}) == "Say hi warmly."
+    assert render_prompt(prompt, {"f": False}) == "Say hi."
+
+
+@pytest.mark.parametrize(
+    "prompt, off, on",
+    [
+        (
+            "Greet the caller.<!-- if f --> Mention the promo.\n<!-- end -->\nBook estimates.",
+            "Greet the caller.\nBook estimates.",
+            "Greet the caller. Mention the promo.\n\nBook estimates.",
+        ),
+        (
+            "Greet the caller.\n<!-- if f -->\nMention the promo. <!-- end -->Book estimates.",
+            "Greet the caller.\nBook estimates.",
+            "Greet the caller.\n\nMention the promo. Book estimates.",
+        ),
+    ],
+)
+def test_mixed_inline_and_line_markers_never_fuse_lines(prompt, off, on):
+    assert render_prompt(prompt, {"f": False}) == off
+    assert render_prompt(prompt, {"f": True}) == on
 
 
 def test_system_instruction_follows_the_run_flags(tmp_path):
