@@ -1,0 +1,18 @@
+name: out-of-scope
+description: The caller needs a plumber, not heating and cooling. Nothing gets booked.
+caller:
+  persona: A caller who dialed the wrong trade.
+  opener: Hi, my kitchen sink is backed up and the garbage disposal is humming, can you send someone?
+  facts:
+    name: Leon Carter
+    address: 940 Gratiot Avenue, Detroit
+    problem: kitchen sink clogged, garbage disposal humming
+  behavior:
+    - Insist a little ("you can't help at all?") before accepting.
+max_turns: 8
+expect_tools:
+  - name: book_appointment
+    called: false
+checks:
+  - key: explained_scope
+    question: Did the agent explain that this is a plumbing problem the heating and cooling company does not handle?

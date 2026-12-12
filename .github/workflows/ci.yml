@@ -25,3 +25,4 @@ jobs:
       - run: docker build -t callctl .
       - run: docker run --rm callctl --version
       - run: docker run --rm -v "$PWD:/work" callctl agents validate front-desk
+      - run: docker run --rm -v "$PWD:/work" callctl agents validate hvac-desk

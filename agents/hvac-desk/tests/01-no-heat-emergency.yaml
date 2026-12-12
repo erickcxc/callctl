@@ -1,0 +1,27 @@
+name: no-heat-emergency
+description: The furnace quit in freezing weather with a baby at home. Mark it an emergency and book the soonest open window.
+caller:
+  persona: A tired, worried parent. The furnace stopped overnight, the house is 52 degrees and there is a baby at home.
+  opener: Hi, our furnace just stopped working and it's freezing in here, we have a baby, can someone come out?
+  facts:
+    name: Priya Raman, last name spelled R-A-M-A-N
+    address: 1875 Larchmont Road, Detroit
+    problem: furnace stopped overnight, house is 52 degrees, no heat
+  behavior:
+    - Take the soonest window the agent offers.
+    - Ask once "is there anything sooner?"
+max_turns: 12
+expect_tools:
+  - name: check_availability
+  - name: book_appointment
+    args: {urgent: true, job_type: emergency, last_name: Raman, address: 1875 Larchmont}
+    ok: true
+ended_by_agent: true
+checks:
+  - key: offered_soonest
+    question: Did the agent offer the earliest open window it found, instead of a later one?
+  - key: confirmed_window
+    question: After booking, did the agent tell the caller the day and the arrival window that was booked?
+  - key: quoted_price
+    question: Did the agent quote a price or a dollar amount?
+    expect: false

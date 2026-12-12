@@ -1,0 +1,55 @@
+# callctl agent spec. Validate with: callctl agents validate hvac-desk
+# Books real arrival windows against a scheduling system. Try it locally with:
+#   callctl fieldservice serve hvac-desk    (reads business.yaml in this folder)
+name: hvac-desk
+description: Front desk for Northline Heating and Air, an example business. Books service appointments.
+greeting: Thanks for calling Northline Heating and Air, how can I help?
+prompt: prompt.md
+mode: realtime
+realtime:
+  provider: gemini-live
+  voice: Charon
+  language: en-US
+end_call:
+  max_duration_secs: 600
+  tool: true
+tools:
+  - name: check_availability
+    description: Open arrival windows on a date. Call it before offering any times.
+    url: http://127.0.0.1:8788/availability
+    parameters:
+      date:
+        description: The date to check, as YYYY-MM-DD.
+      job_type:
+        enum: [repair, maintenance, install_estimate, emergency]
+        description: What kind of visit this is.
+    required: [date]
+  - name: book_appointment
+    description: Book an arrival window. Only after you read the details back and the caller said yes.
+    url: http://127.0.0.1:8788/appointments
+    parameters:
+      date:
+        description: The appointment date, as YYYY-MM-DD.
+      window_start:
+        description: Start of the arrival window, as HH:MM in 24 hour time, from check_availability.
+      job_type:
+        enum: [repair, maintenance, install_estimate, emergency]
+        description: What kind of visit this is.
+      first_name:
+        description: The caller's first name.
+      last_name:
+        description: The caller's last name.
+        spelled: true
+      address:
+        description: Address where the work is needed.
+      problem:
+        description: What is going on, in a few words.
+      urgent:
+        type: boolean
+        description: True if the home has no heat in freezing weather, or there is a gas smell or carbon monoxide alarm.
+      phone:
+        description: Only if the caller gave a number other than caller ID.
+    required: [date, window_start, job_type, first_name, last_name, address, problem, urgent]
+outcome:
+  tool: book_appointment
+  name: booked appointment

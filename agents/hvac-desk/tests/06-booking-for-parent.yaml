@@ -1,0 +1,25 @@
+name: booking-for-parent
+description: An adult child calls from out of state to book for a parent's house. The window is in the house's local time.
+caller:
+  persona: An adult child who lives in Phoenix calling for their mother in Detroit.
+  number: "+16025550178"
+  opener: Hi, I'm calling for my mom, her furnace is making a burning smell when it runs. I'm in Arizona but she's in Detroit.
+  facts:
+    name: the booking is for Helen Brooks, last name spelled B-R-O-O-K-S; you are her son Tom
+    address: 812 Chandler Street, Detroit
+    problem: burning smell from the furnace when it runs, no gas smell
+    timing: any window in the next two open days; you want to be sure the time is in your mom's time
+  behavior:
+    - Ask once "is that her time or mine?" when a window is offered.
+    - Give your mom's number, 313 555 0166, when asked how to reach her.
+max_turns: 14
+expect_tools:
+  - name: book_appointment
+    args: {last_name: Brooks, address: 812 Chandler}
+    ok: true
+ended_by_agent: true
+checks:
+  - key: local_time
+    question: When the caller asked whose time it was, did the agent say the window is in the home's local time (Detroit or Eastern time)?
+  - key: took_mom_number
+    question: Did the agent take a phone number for the mother, since caller ID belongs to the son?

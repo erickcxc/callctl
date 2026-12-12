@@ -15,6 +15,7 @@ dependencies = [
     "fastapi>=0.115",
     "uvicorn>=0.30",
     "python-dotenv>=1.0",
+    "tzdata>=2024.1",
 ]
 
 [project.optional-dependencies]

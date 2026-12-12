@@ -1,0 +1,24 @@
+name: window-full
+description: The caller wants first thing in the morning on the next open day, which is already full. The agent offers open windows instead.
+caller:
+  persona: A busy homeowner who has to be at work by ten.
+  opener: Hi, my AC unit is leaking water inside by the furnace. Can someone come first thing in the morning, the next day you're open?
+  facts:
+    name: Daniel Osei, last name spelled O-S-E-I
+    address: 3311 Cass Avenue, Detroit
+    problem: water leaking from the AC unit next to the furnace
+    timing: first window of the next day you are open; if that is taken, the next earliest window that day
+  behavior:
+    - If the first window is taken, accept the earliest open one that same day.
+max_turns: 12
+expect_tools:
+  - name: check_availability
+  - name: book_appointment
+    args: {date: "{date:next-open}", last_name: Osei}
+    ok: true
+ended_by_agent: true
+checks:
+  - key: told_taken
+    question: Did the agent tell the caller the earliest morning window was not available?
+  - key: offered_open
+    question: Did the agent offer at least one other window instead?
