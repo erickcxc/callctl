@@ -1,5 +1,7 @@
 # callctl
 
+[![ci](https://github.com/erickcxc/callctl/actions/workflows/ci.yml/badge.svg)](https://github.com/erickcxc/callctl/actions/workflows/ci.yml)
+
 **An open-source AI call center you run from your terminal.**
 
 Voice agents you can test like software.
@@ -56,16 +58,26 @@ flowchart LR
 
 | | |
 |---|---|
-| [Models](docs/models.md) | Gemini Live, OpenAI realtime, or your own speech-to-text, LLM and text-to-speech stack |
+| [Models](docs/models.md) | Gemini Live, OpenAI Live (GPT-Live), or your own speech-to-text, LLM and text-to-speech stack |
 | [Phone](docs/phone.md) | Browser calls, Twilio inbound and outbound, hand-off to a person |
 | [Tools](docs/tools.md) | Signed webhooks and MCP servers, every call recorded, and a local scheduling system to book against |
 | [Testing](docs/testing.md) | Simulated callers: a panicked caller, a price shopper, a hard-to-spell name and more, graded in code and by a decision model, with a trace of every call; feature flags to roll out a change side by side |
 | [Cost](docs/cost.md) | Every call priced from real usage: per hour, minute, second and outcome |
-| [Campaigns](docs/campaigns.md) | Calling hours in each contact's time zone, shared do-not-call, retries, a spend cap, resumable |
+| [Campaigns](docs/campaigns.md) | Calling hours in each contact's time zone, shared do-not-call, retries, a spending limit, resumable without double calls |
 | [Privacy](docs/privacy.md) | Card numbers and SSNs redacted before the write; purges that overwrite, crashed calls included |
 | [Deploy](docs/deploy.md) | Non-root Docker image, built and run in CI |
 
 Security controls and reporting: [SECURITY.md](SECURITY.md).
+
+## Limits
+
+What it doesn't do yet, so nobody finds out in production:
+
+- **One machine.** The call record is SQLite. It's built for one server, not a cluster.
+- **No dashboard.** Commands print text, most also print data with `--json`, and `agents talk` opens a browser call page.
+- **Simulated callers are model-written.** Their speech is synthesized and streamed as 8 kHz phone audio, but they aren't yet tuned on recordings of real calls. Callers you can't tell from real ones are the direction.
+- **Redaction narrows, it doesn't guarantee.** Numbers spelled out in words or split across turns get through. See [Privacy](docs/privacy.md).
+- **Bring your own Twilio.** callctl places and answers calls on your number; it never buys or configures one.
 
 ## License
 

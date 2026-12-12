@@ -149,7 +149,7 @@ def pcm16_to_ulaw(pcm: np.ndarray) -> bytes:
 
 def to_phone(pcm24k: bytes, noise: float = 0.0, seed: int = 0) -> bytes:
     """24 kHz 16-bit PCM -> 8 kHz mu-law, with optional background noise."""
-    x = np.frombuffer(pcm24k, dtype=np.int16).astype(np.float32)
+    x: np.ndarray = np.frombuffer(pcm24k, dtype=np.int16).astype(np.float32)
     # Average groups of 3 samples: a simple low-pass + decimate to 8 kHz.
     n = len(x) // 3 * 3
     x = x[:n].reshape(-1, 3).mean(axis=1)
@@ -442,7 +442,7 @@ async def simulate(
                 t0 = time.monotonic()
                 for i in range(0, len(ulaw), step):
                     chunk = ulaw[i : i + step].ljust(step, b"\xff")
-                    msg = {"event": "media", "streamSid": stream_sid}
+                    msg: dict[str, Any] = {"event": "media", "streamSid": stream_sid}
                     msg["media"] = {"payload": base64.b64encode(chunk).decode()}
                     await ws.send(json.dumps(msg))
                     # Real-time pacing: the agent hears speech at talking speed.

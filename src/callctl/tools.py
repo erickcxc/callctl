@@ -182,7 +182,7 @@ def webhook_schema(tool: WebhookToolSpec, context: dict, record: Recorder) -> Fu
 def end_call_schema(
     record: Recorder, guard: Callable[[], str | None] | None = None
 ) -> FunctionSchema:
-    held = []
+    held: list[bool] = []
 
     async def handler(params: FunctionCallParams) -> None:
         args = dict(params.arguments)
@@ -255,7 +255,7 @@ def mcp_client(server: McpServerSpec):
         )
     else:
         params = StdioServerParameters(
-            command=server.command,
+            command=server.command or "",  # set: the spec requires a url or a command
             args=server.args,
             env={k: expand_env(v) for k, v in server.env.items()} or None,
         )
@@ -321,6 +321,8 @@ def _recorded(schema: FunctionSchema, record: Recorder) -> FunctionSchema:
 
         params.result_callback = capture
         try:
+            if inner is None:  # recorded as a failed call, never dropped silently
+                raise RuntimeError(f"MCP tool {schema.name} has no handler")
             await inner(params)
             ok = True
         except Exception as e:
