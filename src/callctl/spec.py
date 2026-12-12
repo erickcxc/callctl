@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from datetime import datetime, tzinfo
 from pathlib import Path
-from typing import Literal
+from typing import Literal, NamedTuple
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import yaml
@@ -122,48 +122,69 @@ FLAG_VALUES = {"on": True, "off": False, "true": True, "false": False}
 FLAG_BLOCK_RE = re.compile(r"<!--\s*(if|end)\b\s*(not\s+)?([a-z0-9_]*)\s*-->")
 
 
-def flag_blocks(prompt: str) -> list[tuple[int, int, str, bool]]:
-    """(start, end, flag, keep_when) for each flagged section. Raises ValueError on a section
-    that is nested, unclosed or closed without being opened."""
-    blocks: list[tuple[int, int, str, bool]] = []
-    open_at: tuple[int, str, bool] | None = None
+class FlagBlock(NamedTuple):
+    """One flagged section. Each marker's span covers its whole line when the marker is
+    alone on that line, so removing it leaves the text around it exactly as written."""
+
+    open_span: tuple[int, int]
+    close_span: tuple[int, int]
+    flag: str
+    keep_when: bool
+
+
+def _line_span(prompt: str, start: int, end: int) -> tuple[int, int] | None:
+    """The marker's whole line, newline included, if nothing else is on that line."""
+    line_start = prompt.rfind("\n", 0, start) + 1
+    line_end = prompt.find("\n", end)
+    line_end = len(prompt) if line_end == -1 else line_end + 1
+    if prompt[line_start:start].strip() or prompt[end:line_end].strip():
+        return None
+    return line_start, line_end
+
+
+def flag_blocks(prompt: str) -> list[FlagBlock]:
+    """Each flagged section in order. Raises ValueError on a section that is nested,
+    unclosed, unnamed or closed without being opened."""
+    blocks: list[FlagBlock] = []
+    opened: tuple[re.Match[str], str, bool] | None = None
     for m in FLAG_BLOCK_RE.finditer(prompt):
         kind, negated, name = m.group(1), bool(m.group(2)), m.group(3)
         line = prompt.count("\n", 0, m.start()) + 1
         if kind == "if":
             if not name:
                 raise ValueError(f"line {line}: '<!-- if -->' needs a flag name")
-            if open_at:
+            if opened:
                 raise ValueError(f"line {line}: flagged sections can't be nested")
-            open_at = (m.start(), name, not negated)
+            opened = (m, name, not negated)
         else:
-            if not open_at:
+            if not opened:
                 raise ValueError(f"line {line}: '<!-- end -->' without an '<!-- if ... -->'")
-            blocks.append((open_at[0], m.end(), open_at[1], open_at[2]))
-            open_at = None
-    if open_at:
-        line = prompt.count("\n", 0, open_at[0]) + 1
-        raise ValueError(f"line {line}: '<!-- if {open_at[1]} -->' is never closed")
+            o = opened[0]
+            open_line, close_line = _line_span(prompt, *o.span()), _line_span(prompt, *m.span())
+            # Whole lines only when both markers stand alone; otherwise cut just the
+            # markers, so no newline is lost and no two lines run together.
+            if open_line and close_line:
+                blocks.append(FlagBlock(open_line, close_line, opened[1], opened[2]))
+            else:
+                blocks.append(FlagBlock(o.span(), m.span(), opened[1], opened[2]))
+            opened = None
+    if opened:
+        line = prompt.count("\n", 0, opened[0].start()) + 1
+        raise ValueError(f"line {line}: '<!-- if {opened[1]} -->' is never closed")
     return blocks
 
 
 def render_prompt(prompt: str, flags: dict[str, bool]) -> str:
-    """The prompt with each flagged section kept or dropped, and the markers removed."""
-    blocks = flag_blocks(prompt)
-    if not blocks:
-        return prompt.strip()  # unflagged prompts reach the model exactly as written
-    out, pos = "", 0
-    for start, end, name, keep_when in blocks:
-        out += prompt[pos:start]
-        kept = FLAG_BLOCK_RE.sub("", prompt[start:end]) if flags[name] == keep_when else ""
-        # Tidy only the seam where a marker or section was cut, never the author's own text.
-        seam = len(out.rstrip("\n"))
-        out = out[:seam] + ("\n\n" if seam else "") + kept.strip("\n")
-        pos = end
-    rest = prompt[pos:].lstrip("\n")
-    if rest:
-        out = out.rstrip("\n") + "\n\n" + rest
-    return out.strip()
+    """The prompt with each flagged section kept or dropped. Marker lines and dropped
+    sections are cut out whole; every other character stays exactly as written."""
+    out, pos = [], 0
+    for b in flag_blocks(prompt):
+        out.append(prompt[pos : b.open_span[0]])
+        if flags[b.flag] == b.keep_when:
+            out.append(prompt[b.open_span[1] : b.close_span[0]])
+        pos = b.close_span[1]
+    out.append(prompt[pos:])
+    return "".join(out).strip()
 
 
 E164_RE = re.compile(r"^\+[1-9][0-9]{6,14}$")
@@ -460,7 +481,7 @@ def load_agent(name_or_path: str, root: Path | None = None) -> Agent:
     if not prompt_text.strip():
         raise SpecError(f"prompt file is empty: {prompt_file}")
     try:
-        undeclared = sorted({b[2] for b in flag_blocks(prompt_text)} - set(spec.flags))
+        undeclared = sorted({b.flag for b in flag_blocks(prompt_text)} - set(spec.flags))
     except ValueError as e:
         raise SpecError(f"{prompt_file}: {e}") from e
     if undeclared:
