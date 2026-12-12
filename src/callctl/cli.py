@@ -586,6 +586,20 @@ def calls_tools(
     _out(calls, as_json, text or f"run {r.id}: no tool calls")
 
 
+@calls_app.command("trace")
+def calls_trace(
+    run: str = typer.Argument("last", help="Run id or prefix, or 'last'."),
+    as_json: bool = JsonOpt,
+) -> None:
+    """One call top to bottom: turns, tool calls with results, latency, the first failure."""
+    from callctl import trace
+
+    store = Store()
+    r = _resolve(store, run)
+    t = trace.build(store, r.id)
+    _out(t, as_json, trace.render(t))
+
+
 @tools_app.command("stub")
 def tools_stub(
     port: int = typer.Option(8787, help="Port to listen on (127.0.0.1 only)."),
