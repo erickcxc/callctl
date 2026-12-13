@@ -80,6 +80,11 @@ class TwilioLine:
         if not self.playing:
             self._drained.set()
 
+    def gone(self) -> None:
+        """The caller left: nothing queued will ever play, so nothing waits for it."""
+        self._played = self._sent
+        self._drained.set()
+
     async def clear(self) -> None:
         """Drop agent audio Twilio has queued but not played."""
         await self._send({"event": "clear", "streamSid": self.stream_sid})
@@ -188,15 +193,17 @@ class LiveCall:
     # --- Twilio events -----------------------------------------------------------------
 
     async def _pump_caller(self) -> None:
-        """Forward caller audio to the session until Twilio stops the stream."""
+        """Read the Twilio stream until the call is torn down. Caller audio is forwarded
+        only while the call is live; marks and `stop` are handled to the very end, so the
+        wait for the agent's last words sees playback finish or the caller leave."""
         try:
-            while not self._done.is_set():
+            while True:
                 raw = await self.line.ws.receive_text()
                 msg = json.loads(raw)
                 kind = msg.get("event")
                 if kind == "media":
                     payload = msg.get("media", {}).get("payload")
-                    if payload:
+                    if payload and not self._done.is_set():
                         # Already base64 mu-law at 8 kHz: forward without re-encoding.
                         await self.session.send(
                             {"type": "session.input_audio.append", "audio": payload}
@@ -204,11 +211,18 @@ class LiveCall:
                 elif kind == "mark":
                     self.line.marked(msg.get("mark", {}).get("name", ""))
                 elif kind == "stop":
-                    self.end("caller hung up")
+                    self._caller_left()
                     return
+        except asyncio.CancelledError:
+            raise
         except Exception as e:  # the socket closed under us
             logger.debug(f"twilio stream ended: {e}")
-            self.end("caller hung up")
+            self._caller_left()
+
+    def _caller_left(self) -> None:
+        """The caller is gone: end the call, and stop waiting for audio nobody will hear."""
+        self.end("caller hung up")
+        self.line.gone()
 
     async def _cap(self) -> None:
         await asyncio.sleep(self.agent.spec.end_call.max_duration_secs)

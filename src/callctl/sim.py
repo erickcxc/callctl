@@ -593,6 +593,8 @@ async def simulate(
                 await ws.send(json.dumps({"event": "stop", "streamSid": stream_sid}))
                 await ws.close()
             await asyncio.wait([receiver], timeout=5)
+            for _name, mark_task in pending_marks:
+                mark_task.cancel()
     finally:
         try:
             await asyncio.wait_for(done.wait(), 15)

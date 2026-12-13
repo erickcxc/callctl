@@ -429,3 +429,49 @@ async def test_a_platform_failure_mid_call_still_closes_everything(tmp_path, sto
         assert fake.of("session.close")
     assert store.run_status(call.run_id) == "error"
     assert twilio.closed
+
+
+async def feed_media(twilio: FakeTwilio, stop: asyncio.Event) -> None:
+    """A real line: a 20 ms media frame every 20 ms, whatever else is going on."""
+    frame = base64.b64encode(b"\xff" * 160).decode()
+    while not stop.is_set():
+        twilio.push({"event": "media", "media": {"payload": frame}})
+        await asyncio.sleep(0.02)
+
+
+async def test_playout_ends_on_the_mark_while_media_keeps_flowing(tmp_path, store):
+    async with FakeLive() as fake:
+        call, twilio, task = await start_call(tmp_path, store, fake)
+        stop = asyncio.Event()
+        feeder = asyncio.create_task(feed_media(twilio, stop))
+        await fake.emit({"type": "session.output_audio.delta", "delta": "AAAA"})
+        await asyncio.sleep(0.1)
+        call.end("call cap reached")
+        await asyncio.sleep(0.3)  # several media frames arrive during the wait
+        forwarded = len(fake.of("session.input_audio.append"))
+        twilio.push({"event": "mark", "mark": {"name": "a1"}})
+        t0 = asyncio.get_running_loop().time()
+        await asyncio.wait_for(task, 5)
+        assert asyncio.get_running_loop().time() - t0 < 1
+        stop.set()
+        await feeder
+    # Once the call is ending, caller audio is no longer sent (and billed) to the model.
+    assert len(fake.of("session.input_audio.append")) == forwarded
+
+
+async def test_caller_leaving_during_playout_ends_the_call_at_once(tmp_path, store):
+    async with FakeLive() as fake:
+        call, twilio, task = await start_call(tmp_path, store, fake)
+        stop = asyncio.Event()
+        feeder = asyncio.create_task(feed_media(twilio, stop))
+        await fake.emit({"type": "session.output_audio.delta", "delta": "AAAA"})
+        await asyncio.sleep(0.1)
+        call.end("call cap reached")
+        await asyncio.sleep(0.2)
+        stop.set()
+        await feeder
+        twilio.push({"event": "stop"})
+        t0 = asyncio.get_running_loop().time()
+        run_id = await asyncio.wait_for(task, 5)
+        assert asyncio.get_running_loop().time() - t0 < 1  # no 10 s of billing after hang-up
+    assert "call cap reached" in store.turns(run_id)[-1]["text"]  # first reason stands
