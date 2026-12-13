@@ -70,8 +70,9 @@ class RealtimeSpec(BaseModel):
     def _direct_only_where_built(self) -> RealtimeSpec:
         if self.engine == "direct" and self.provider != "openai-live":
             raise ValueError("engine: direct is only built for provider openai-live")
-        if self.backend_model and self.engine != "direct":
-            raise ValueError("backend_model only applies with engine: direct")
+        backend = {"backend_model", "backend_reasoning"} & self.model_fields_set
+        if backend and self.engine != "direct":
+            raise ValueError(f"{', '.join(sorted(backend))} only applies with engine: direct")
         return self
 
 

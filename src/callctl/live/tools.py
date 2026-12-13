@@ -13,6 +13,7 @@ is still waiting for its output: continuing early is rejected by the API
 
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 from collections.abc import Callable
@@ -30,6 +31,25 @@ BACKEND_RETRIES = 1
 # Error codes caused by our own ordering, not by the backend failing: retrying with
 # another response.create would only repeat them.
 ORDERING_ERRORS = {"function_call_outputs_required", "tool_outputs_required"}
+# Errors that mean delegated work failed and may succeed if asked again. An explicit list:
+# matching words loosely caught nonfatal errors (responses_validation_failed is async and
+# leaves the session running) and our own retry colliding with a running response.
+BACKEND_FAILURES = {
+    "server_error",
+    "internal_error",
+    "response_failed",
+    "backend_error",
+    "delegation_failed",
+    "timeout",
+    "response_timeout",
+}
+# Two reports of one failure (a nested response.failed and a top-level error) count once.
+SAME_FAILURE_SECS = 2.0
+# Longest a tool may run. Webhooks have their own timeout (30 s at most); MCP tools have
+# none, and a caller cannot be kept waiting forever.
+TOOL_TIMEOUT_SECS = 45.0
+# How long the end of a call waits for tools still running before cancelling them.
+TOOL_DRAIN_SECS = 10.0
 
 
 def responses_tool(schema: Any) -> dict[str, Any]:
@@ -48,13 +68,14 @@ def responses_tool(schema: Any) -> dict[str, Any]:
 
 
 def is_backend_error(error: dict[str, Any]) -> bool:
-    """Errors from delegated work (the backend failing or timing out), as opposed to
-    errors about a context append or audio."""
-    code = str(error.get("code") or error.get("type") or "").lower()
+    """Delegated work failed in a way a retry may fix. Anything else (a bad append, a
+    validation notice, our own ordering) is logged, not retried."""
+    code = str(error.get("code") or "").lower()
+    if code in BACKEND_FAILURES:
+        return True
+    # A transport timeout to the backend has been seen with only a message.
     msg = str(error.get("message") or "").lower()
-    if code in ORDERING_ERRORS:
-        return False
-    return any(w in code or w in msg for w in ("response", "delegat", "backend", "tool"))
+    return not code and "timeout" in msg and "responses" in msg
 
 
 class _LlmStub:
@@ -90,6 +111,8 @@ class LiveTools:
         self._done_calls: set[str] = set()
         self._priced: set[str] = set()
         self._retries = BACKEND_RETRIES
+        self._last_failure = -1e9
+        self.tasks: set[asyncio.Task] = set()
         self.ending = False  # set when the call is ending: start no new backend work
 
     def delegation(self, instructions: str, reasoning: str = "low") -> dict[str, Any]:
@@ -115,22 +138,47 @@ class LiveTools:
         if kind == "response.output_item.done":
             item = inner.get("item") or {}
             if item.get("type") == "function_call":
-                await self._run(item)
-        elif kind in ("response.completed", "response.done", "response.failed"):
+                # Never run a tool on the session's reader: a slow webhook would freeze
+                # the agent's audio, transcripts and barge-in until it returned.
+                task = asyncio.create_task(self._run(item))
+                self.tasks.add(task)
+                task.add_done_callback(self.tasks.discard)
+        elif kind in ("response.completed", "response.failed"):
             self._record_usage(inner.get("response") or {})
-            if kind == "response.failed":
-                await self.on_error({"code": "response_failed", **(inner.get("response") or {})})
+            if kind == "response.completed":
+                self._retries = BACKEND_RETRIES  # a retry is per failure, not per call
+            else:
+                await self.on_error({"code": "response_failed"})
 
     async def on_error(self, error: dict[str, Any]) -> None:
         if self.ending or not is_backend_error(error):
+            if error.get("code") not in (None, ""):
+                logger.info(f"run {self.run_id}: live error, not retried: {error}")
             return
+        now = time.monotonic()
+        if now - self._last_failure < SAME_FAILURE_SECS:
+            return  # the same failure reported twice
+        self._last_failure = now
         if self._retries > 0:
             self._retries -= 1
             logger.warning(f"run {self.run_id}: backend error, retrying once: {error}")
+            # With a call still running, its output's continue serves as the retry.
             await self._continue()
             return
         logger.error(f"run {self.run_id}: backend failed again, ending: {error}")
         self._on_backend_failed()
+
+    async def drain(self, timeout: float | None = None) -> None:
+        """At the end of a call: let running tools finish (a booking half done is worse
+        than a short wait), then cancel what is left. A cancelled call is recorded."""
+        if not self.tasks:
+            return
+        wait = TOOL_DRAIN_SECS if timeout is None else timeout
+        _done, pending = await asyncio.wait(set(self.tasks), timeout=wait)
+        for t in pending:
+            t.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
 
     # --- running a call ------------------------------------------------------------------
 
@@ -174,7 +222,14 @@ class LiveTools:
             result_callback=result_callback,
         )
         try:
-            await schema.handler(params)
+            await asyncio.wait_for(schema.handler(params), TOOL_TIMEOUT_SECS)
+        except asyncio.CancelledError:
+            if "result" not in captured:
+                ms = (time.perf_counter() - start) * 1000
+                result = {"error": "the call ended before the tool finished"}
+                self.store.add_tool_call(self.run_id, name, args, result, False, ms)
+            self.pending.pop(call_id, None)
+            raise
         except Exception as e:
             logger.exception(f"tool {name} failed")
             if "result" not in captured:

@@ -10,7 +10,9 @@ is played back as received. callctl keeps the parts the API leaves to the client
 - The turn log, split only on speaker change, with audio-timeline timestamps.
 - The call cap, and a record of how and why the call ended.
 
-Tools, the code-owned closing and the safety timers build on this (see the plan).
+- Tools, run on the backend model GPT-Live delegates to (see tools.py).
+
+The code-owned closing line and the safety timers build on this (see the plan).
 """
 
 from __future__ import annotations
@@ -33,9 +35,11 @@ from callctl.tools import ToolConfigError, build_tools
 
 DEFAULT_MODEL = "gpt-live-1"
 AGENT_ENDED = "agent ended the call"
+TRANSFERRED = "transferred to a person"
+PLAYOUT_QUIET = 0.7  # no new agent audio for this long: the last words are done
 # Endings that are not the platform closing the line. Everything else is recorded with
 # the platform hang-up prefix, so graders never credit the agent for it.
-CALL_ENDINGS = {"caller hung up", "transferred to a person", AGENT_ENDED}
+CALL_ENDINGS = {"caller hung up", TRANSFERRED, AGENT_ENDED}
 GREET_NOW = "(The call has connected. Greet the caller now.)"
 PLAYOUT_TIMEOUT = 10.0  # longest wait for the agent's last words to finish playing
 
@@ -105,15 +109,17 @@ class TwilioLine:
         except TimeoutError:
             return False
 
-    async def hang_up(self) -> None:
+    async def hang_up(self, carrier: bool = True) -> None:
         """Close the media stream; with <Connect><Stream> and nothing after it in the
-        TwiML, Twilio then ends the call."""
+        TwiML, Twilio then ends the call. With carrier=True, also end it through Twilio's
+        API in case the stream is half open. Never after a transfer: the same call now
+        rings a person, and ending it would drop them."""
         if self.closed:
             return
         self.closed = True
         with contextlib.suppress(Exception):
             await self.ws.close()
-        if self._end_call:
+        if carrier and self._end_call:
             with contextlib.suppress(Exception):
                 await self._end_call()
 
@@ -250,7 +256,7 @@ class LiveCall:
         transferred = any(
             c["name"] == "transfer_call" and c["ok"] for c in self.store.tool_calls(self.run_id)
         )
-        self.end("transferred to a person" if transferred else "caller hung up")
+        self.end(TRANSFERRED if transferred else "caller hung up")
         self.line.gone()
 
     async def _cap(self) -> None:
@@ -329,7 +335,7 @@ class LiveCall:
             if self.ended_by and not self.ended_by.startswith("caller") and not s.lost:
                 # Let the agent's last words play out. The caller pump is still running,
                 # so Twilio's mark echoes arrive and this returns as soon as they do.
-                await self.line.wait_played(timeout=PLAYOUT_TIMEOUT)
+                await self._play_out()
         except LiveError:
             raise
         except Exception as e:
@@ -340,13 +346,15 @@ class LiveCall:
             for t in tasks:
                 t.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
+            if self.tools:
+                await self.tools.drain()
             closed = await s.close()
             for client in self._mcp_clients:
                 with contextlib.suppress(Exception):
                     await client.close()
             # Flush only now: transcript deltas for the last words arrive until close.
             self.turns.flush()
-            await self.line.hang_up()
+            await self.line.hang_up(carrier=self.ended_by != TRANSFERRED)
             if started_at is not None:
                 seconds = ((closed or {}).get("usage") or {}).get("seconds")
                 if seconds is None:
@@ -365,6 +373,16 @@ class LiveCall:
             self.store.end_run(self.run_id, status)
             logger.info(f"run {self.run_id} ended: {why}")
         return self.run_id
+
+    async def _play_out(self) -> None:
+        """Wait for the agent's last words to play. Audio can still be arriving when the
+        queue first drains, so wait for a short quiet spell with nothing new queued."""
+        deadline = time.monotonic() + PLAYOUT_TIMEOUT
+        while time.monotonic() < deadline:
+            await self.line.wait_played(timeout=max(0.0, deadline - time.monotonic()))
+            await asyncio.sleep(PLAYOUT_QUIET)
+            if not self.line.playing:
+                return
 
     async def _watch_session(self) -> None:
         """End the call if the Live connection drops without session.closed."""

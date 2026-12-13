@@ -18,7 +18,7 @@ from callctl.cost import price_run
 from callctl.live.bridge import LiveCall, TwilioLine
 from callctl.live.session import LiveSession
 from callctl.live.tools import is_backend_error
-from callctl.spec import Agent, AgentSpec
+from callctl.spec import Agent, AgentSpec, TransferSpec
 from callctl.store import PLATFORM_HANGUP, Store
 from callctl.stub import create_stub_app
 
@@ -73,10 +73,10 @@ def agent_with_tools(tmp_path, url: str) -> Agent:
     return Agent(spec=spec, path=tmp_path, prompt_text="You answer the phone.")
 
 
-async def start(tmp_path, store, fake, url):
+async def start(tmp_path, store, fake, url, agent=None):
     twilio = FakeTwilio()
     call = LiveCall(
-        agent_with_tools(tmp_path, url),
+        agent or agent_with_tools(tmp_path, url),
         TwilioLine(twilio, "MZ"),
         store,
         channel="sim",
@@ -198,13 +198,24 @@ async def test_end_call_from_the_backend_hangs_up_as_the_agent(tmp_path, store, 
     assert twilio.closed
 
 
-async def test_backend_error_is_retried_once_then_ends_the_call(tmp_path, store, stub):
+async def test_backend_error_is_retried_once_then_ends_the_call(tmp_path, store, stub, monkeypatch):
+    from callctl.live import tools as live_tools
+
+    monkeypatch.setattr(live_tools, "SAME_FAILURE_SECS", 0)
     url, _ = stub
-    failure = {"type": "error", "error": {"code": "response_timeout", "message": "backend"}}
+    failure = {"type": "error", "error": {"code": "server_error", "message": "internal error"}}
     async with FakeLive() as fake:
         call, twilio, task = await start(tmp_path, store, fake, url)
-        # A complaint about an append is not a backend failure.
-        await fake.emit({"type": "error", "error": {"code": "invalid_append", "message": "x"}})
+        # Not backend failures: a bad append (even one naming delegation_id), the async
+        # validation notice, and our own retry colliding with a running response.
+        for code, msg in [
+            ("invalid_value", "delegation_id must be null with responses delegation"),
+            ("responses_validation_failed", "tool schema warning"),
+            ("conversation_already_has_active_response", "a response is in progress"),
+        ]:
+            await fake.emit({"type": "error", "error": {"code": code, "message": msg}})
+        await asyncio.sleep(0.05)
+        assert not fake.of("response.create")
         await fake.emit(failure)
         await until(lambda: fake.of("response.create"))
         assert not task.done()
@@ -214,10 +225,203 @@ async def test_backend_error_is_retried_once_then_ends_the_call(tmp_path, store,
     assert last.startswith(PLATFORM_HANGUP) and "backend error" in last
 
 
-def test_ordering_errors_are_not_retried():
-    assert not is_backend_error({"code": "function_call_outputs_required"})
+async def test_retry_budget_resets_after_a_success_and_double_reports_count_once(
+    tmp_path, store, stub
+):
+    url, _ = stub
+    failed = {"type": "response.event", "event": {"type": "response.failed", "response": {}}}
+    error = {"type": "error", "error": {"code": "server_error", "message": "x"}}
+    ok = {"type": "response.event", "event": {"type": "response.completed", "response": {}}}
+    async with FakeLive() as fake:
+        call, twilio, task = await start(tmp_path, store, fake, url)
+        await fake.emit(failed)
+        await fake.emit(error)  # the same failure, reported again: not a second one
+        await until(lambda: fake.of("response.create"))
+        await asyncio.sleep(0.05)
+        assert not task.done()
+        await fake.emit(ok)  # the retry worked
+        call.tools._last_failure = -1e9  # a later, separate failure
+        await fake.emit(error)
+        await until(lambda: len(fake.of("response.create")) == 2)
+        assert not task.done()  # retried again, not ended
+        twilio.push({"event": "stop"})
+        await asyncio.wait_for(task, 5)
+
+
+def test_error_classification_is_an_explicit_list():
+    assert is_backend_error({"code": "server_error"})
     assert is_backend_error({"code": "response_failed"})
-    assert not is_backend_error({"code": "invalid_append", "message": "too long"})
+    assert is_backend_error({"message": "Connection timeout to host responses backend"})
+    assert not is_backend_error({"code": "function_call_outputs_required"})
+    assert not is_backend_error({"code": "responses_validation_failed"})
+    assert not is_backend_error({"code": "conversation_already_has_active_response"})
+    assert not is_backend_error({"code": "invalid_value", "message": "bad delegation_id"})
+
+
+async def test_a_slow_tool_does_not_freeze_the_agent(tmp_path, store, stub):
+    # Tools run beside the session reader: audio keeps reaching the caller meanwhile.
+    from types import SimpleNamespace
+
+    url, _ = stub
+    release = asyncio.Event()
+
+    async def slow(params):
+        await release.wait()
+        await params.result_callback({"ok": True})
+
+    async with FakeLive() as fake:
+        call, twilio, task = await start(tmp_path, store, fake, url)
+        call.tools.schemas["log_callback"] = SimpleNamespace(name="log_callback", handler=slow)
+        await fake.emit(fn_call("call_s", "log_callback", {"name": "A", "phone": "1"}))
+        await fake.emit({"type": "session.output_audio.delta", "delta": "QUFB"})
+        await until(lambda: twilio.of("media"), timeout=1)  # audio flowed during the tool
+        assert not fake.of("response.item.create")
+        release.set()
+        await until(lambda: fake.of("response.create"))
+        twilio.push({"event": "stop"})
+        await asyncio.wait_for(task, 5)
+
+
+async def test_two_calls_continue_only_after_both_outputs(tmp_path, store, stub):
+    from types import SimpleNamespace
+
+    url, _ = stub
+    release = asyncio.Event()
+
+    async def slow(params):
+        await release.wait()
+        await params.result_callback({"ok": "slow"})
+
+    async def fast(params):
+        await params.result_callback({"ok": "fast"})
+
+    async with FakeLive() as fake:
+        call, twilio, task = await start(tmp_path, store, fake, url)
+        call.tools.schemas["slow"] = SimpleNamespace(name="slow", handler=slow)
+        call.tools.schemas["fast"] = SimpleNamespace(name="fast", handler=fast)
+        await fake.emit(fn_call("c1", "slow", {}))
+        await fake.emit(fn_call("c2", "fast", {}))
+        await until(lambda: fake.of("response.item.create"))
+        await asyncio.sleep(0.05)
+        assert not fake.of("response.create")  # c1 still waits for its output
+        release.set()
+        await until(lambda: fake.of("response.create"))
+        assert len(fake.of("response.item.create")) == 2
+        assert len(fake.of("response.create")) == 1
+        twilio.push({"event": "stop"})
+        await asyncio.wait_for(task, 5)
+
+
+async def test_a_tool_cut_off_by_the_end_of_the_call_is_recorded(
+    tmp_path, store, stub, monkeypatch
+):
+    from types import SimpleNamespace
+
+    from callctl.live import tools as live_tools
+
+    monkeypatch.setattr(live_tools, "TOOL_DRAIN_SECS", 0.1)
+    url, _ = stub
+
+    async def hangs(params):
+        await asyncio.sleep(60)
+
+    async with FakeLive() as fake:
+        call, twilio, task = await start(tmp_path, store, fake, url)
+        call.tools.schemas["book"] = SimpleNamespace(name="book", handler=hangs)
+        await fake.emit(fn_call("c9", "book", {"day": "Friday"}))
+        await asyncio.sleep(0.05)
+        twilio.push({"event": "stop"})
+        run_id = await asyncio.wait_for(task, 5)
+    (rec,) = store.tool_calls(run_id)
+    assert rec["name"] == "book" and rec["ok"] == 0
+    assert "ended before the tool finished" in json.dumps(rec["result"])
+
+
+async def test_end_call_lets_the_goodbye_play_first(tmp_path, store, stub):
+    url, _ = stub
+    async with FakeLive() as fake:
+        call, twilio, task = await start(tmp_path, store, fake, url)
+        await fake.emit({"type": "session.output_audio.delta", "delta": "QUFB"})
+        await until(lambda: twilio.of("mark"))
+        await fake.emit(fn_call("call_e", "end_call", {"reason": "done"}))
+        await asyncio.sleep(0.3)
+        assert not task.done()  # goodbye still playing
+        twilio.push({"event": "mark", "mark": {"name": "a1"}})
+        await asyncio.wait_for(task, 5)
+
+
+async def test_end_call_is_held_once_when_the_outcome_was_never_saved(tmp_path, store, stub):
+    from callctl.spec import OutcomeSpec
+
+    url, _ = stub
+    agent = agent_with_tools(tmp_path, url)
+    agent.spec.outcome = OutcomeSpec(tool="log_callback", name="callback")
+    async with FakeLive() as fake:
+        call, twilio, task = await start(tmp_path, store, fake, url, agent)
+        await fake.emit(fn_call("e1", "end_call", {}))
+        await until(lambda: fake.of("response.create"))
+        held = fake.of("response.item.create")[0]["item"]["output"]
+        assert '"held"' in held and not task.done()  # warned, and the backend goes on
+        await fake.emit(fn_call("e2", "end_call", {}))  # a second end_call goes through
+        run_id = await asyncio.wait_for(task, 5)
+    assert store.turns(run_id)[-1]["text"] == "Call ended: agent ended the call."
+
+
+async def test_transfer_ends_the_stream_without_hanging_up_the_call(tmp_path, store, stub):
+    url, _ = stub
+    agent = agent_with_tools(tmp_path, url)
+    agent.spec.transfer = TransferSpec(number="+13135550199")
+    transfers, hangups = [], []
+
+    async def do_transfer(number):
+        transfers.append(number)
+        return True
+
+    async def end_call():
+        hangups.append(True)
+
+    async with FakeLive() as fake:
+        twilio = FakeTwilio()
+        call = LiveCall(
+            agent,
+            TwilioLine(twilio, "MZ", end_call=end_call),
+            store,
+            channel="phone",
+            session=LiveSession(url=fake.url),
+            do_transfer=do_transfer,
+        )
+        task = asyncio.create_task(call.run())
+        await until(lambda: fake.of("session.instructions.append"))
+        await fake.emit(fn_call("t1", "transfer_call", {"reason": "wants a person"}))
+        await until(lambda: transfers)
+        twilio.push({"event": "stop"})  # Twilio ends the stream when the Dial starts
+        run_id = await asyncio.wait_for(task, 5)
+    assert transfers == ["+13135550199"]
+    assert hangups == []  # ending the CallSid now would drop the person it rings
+    assert store.turns(run_id)[-1]["text"] == "Call ended: transferred to a person."
+
+
+async def test_a_plain_hang_up_still_ends_the_call_at_the_carrier(tmp_path, store, stub):
+    url, _ = stub
+    hangups = []
+
+    async def end_call():
+        hangups.append(True)
+
+    async with FakeLive() as fake:
+        twilio = FakeTwilio()
+        call = LiveCall(
+            agent_with_tools(tmp_path, url),
+            TwilioLine(twilio, "MZ", end_call=end_call),
+            store,
+            channel="phone",
+            session=LiveSession(url=fake.url),
+        )
+        task = asyncio.create_task(call.run())
+        await until(lambda: fake.of("session.instructions.append"))
+        await fake.emit(fn_call("e", "end_call", {}))
+        await asyncio.wait_for(task, 5)
+    assert hangups == [True]
 
 
 async def test_no_continue_while_another_call_waits(tmp_path, store, stub):
