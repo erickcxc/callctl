@@ -71,7 +71,7 @@ def is_backend_error(error: dict[str, Any]) -> bool:
     """Delegated work failed in a way a retry may fix. Anything else (a bad append, a
     validation notice, our own ordering) is logged, not retried."""
     code = str(error.get("code") or "").lower()
-    if code in BACKEND_FAILURES:
+    if code in BACKEND_FAILURES or (not code and error.get("type") == "server_error"):
         return True
     # A transport timeout to the backend has been seen with only a message.
     msg = str(error.get("message") or "").lower()
@@ -111,7 +111,8 @@ class LiveTools:
         self._done_calls: set[str] = set()
         self._priced: set[str] = set()
         self._retries = BACKEND_RETRIES
-        self._last_failure = -1e9
+        self._last_failure: tuple[float, str] = (-1e9, "")
+        self.transfer_started = False
         self.tasks: set[asyncio.Task] = set()
         self.ending = False  # set when the call is ending: start no new backend work
 
@@ -147,18 +148,29 @@ class LiveTools:
             self._record_usage(inner.get("response") or {})
             if kind == "response.completed":
                 self._retries = BACKEND_RETRIES  # a retry is per failure, not per call
+                self._last_failure = (-1e9, "")
             else:
-                await self.on_error({"code": "response_failed"})
+                response = inner.get("response") or {}
+                await self.on_error(
+                    {"code": "response_failed", "detail": response.get("error")},
+                    channel="response",
+                )
 
-    async def on_error(self, error: dict[str, Any]) -> None:
+    async def on_error(self, error: dict[str, Any], channel: str = "error") -> None:
         if self.ending or not is_backend_error(error):
-            if error.get("code") not in (None, ""):
+            if error:
                 logger.info(f"run {self.run_id}: live error, not retried: {error}")
             return
+        # One failure can be reported twice, once on each channel (a nested
+        # response.failed and a top-level error). Only a report on the other channel
+        # shortly after counts as the same failure; the retry failing again arrives on
+        # its own channel and is a real second failure.
         now = time.monotonic()
-        if now - self._last_failure < SAME_FAILURE_SECS:
-            return  # the same failure reported twice
-        self._last_failure = now
+        last_at, last_channel = self._last_failure
+        self._last_failure = (now, channel)
+        if channel != last_channel and now - last_at < SAME_FAILURE_SECS:
+            self._last_failure = (-1e9, "")  # the pair is matched; the next one is new
+            return
         if self._retries > 0:
             self._retries -= 1
             logger.warning(f"run {self.run_id}: backend error, retrying once: {error}")
@@ -171,14 +183,15 @@ class LiveTools:
     async def drain(self, timeout: float | None = None) -> None:
         """At the end of a call: let running tools finish (a booking half done is worse
         than a short wait), then cancel what is left. A cancelled call is recorded."""
-        if not self.tasks:
-            return
-        wait = TOOL_DRAIN_SECS if timeout is None else timeout
-        _done, pending = await asyncio.wait(set(self.tasks), timeout=wait)
-        for t in pending:
-            t.cancel()
-        if pending:
-            await asyncio.gather(*pending, return_exceptions=True)
+        self.ending = True
+        deadline = time.monotonic() + (TOOL_DRAIN_SECS if timeout is None else timeout)
+        while self.tasks:  # a call can still arrive while we wait; it is refused fast
+            left = deadline - time.monotonic()
+            _done, pending = await asyncio.wait(set(self.tasks), timeout=max(0.0, left))
+            if pending and time.monotonic() >= deadline:
+                for t in pending:
+                    t.cancel()
+                await asyncio.gather(*pending, return_exceptions=True)
 
     # --- running a call ------------------------------------------------------------------
 
@@ -190,6 +203,15 @@ class LiveTools:
         name = item.get("name", "")
         self.pending[call_id] = name
         start = time.perf_counter()
+        if self.ending:  # the caller is gone: never act for them
+            result_end: Any = {"error": "the call is ending"}
+            self.store.add_tool_call(self.run_id, name, {}, result_end, False, 0.0)
+            await self._finish(call_id, result_end, run_llm=False)
+            return
+        if name == "transfer_call":
+            # Set before the transfer starts: Twilio may end the stream before the
+            # request returns, and the end of the call must know a transfer is in flight.
+            self.transfer_started = True
         try:
             args = json.loads(item.get("arguments") or "{}")
             if not isinstance(args, dict):
@@ -244,14 +266,16 @@ class LiveTools:
 
     async def _finish(self, call_id: str, result: Any, run_llm: bool) -> None:
         output = result if isinstance(result, str) else json.dumps(result, default=str)
-        await self.session.send(
-            {
-                "type": "response.item.create",
-                "event_id": protocol.event_id("out"),
-                "item": {"type": "function_call_output", "call_id": call_id, "output": output},
-            }
-        )
-        self.pending.pop(call_id, None)
+        try:
+            await self.session.send(
+                {
+                    "type": "response.item.create",
+                    "event_id": protocol.event_id("out"),
+                    "item": {"type": "function_call_output", "call_id": call_id, "output": output},
+                }
+            )
+        finally:
+            self.pending.pop(call_id, None)
         if run_llm:
             await self._continue()
 

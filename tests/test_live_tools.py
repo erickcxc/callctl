@@ -199,9 +199,6 @@ async def test_end_call_from_the_backend_hangs_up_as_the_agent(tmp_path, store, 
 
 
 async def test_backend_error_is_retried_once_then_ends_the_call(tmp_path, store, stub, monkeypatch):
-    from callctl.live import tools as live_tools
-
-    monkeypatch.setattr(live_tools, "SAME_FAILURE_SECS", 0)
     url, _ = stub
     failure = {"type": "error", "error": {"code": "server_error", "message": "internal error"}}
     async with FakeLive() as fake:
@@ -235,17 +232,124 @@ async def test_retry_budget_resets_after_a_success_and_double_reports_count_once
     async with FakeLive() as fake:
         call, twilio, task = await start(tmp_path, store, fake, url)
         await fake.emit(failed)
-        await fake.emit(error)  # the same failure, reported again: not a second one
+        await fake.emit(error)  # the same failure on the other channel: not a second one
         await until(lambda: fake.of("response.create"))
         await asyncio.sleep(0.05)
-        assert not task.done()
+        assert not task.done() and len(fake.of("response.create")) == 1
         await fake.emit(ok)  # the retry worked
-        call.tools._last_failure = -1e9  # a later, separate failure
-        await fake.emit(error)
+        await fake.emit(failed)  # a later, separate failure gets its own retry
         await until(lambda: len(fake.of("response.create")) == 2)
-        assert not task.done()  # retried again, not ended
+        assert not task.done()
         twilio.push({"event": "stop"})
         await asyncio.wait_for(task, 5)
+
+
+async def test_a_retry_that_fails_fast_still_ends_the_call(tmp_path, store, stub):
+    url, _ = stub
+    failed = {"type": "response.event", "event": {"type": "response.failed", "response": {}}}
+    async with FakeLive() as fake:
+        call, twilio, task = await start(tmp_path, store, fake, url)
+        await fake.emit(failed)
+        await until(lambda: fake.of("response.create"))
+        await fake.emit(failed)  # the retry failed half a second later, not a duplicate
+        run_id = await asyncio.wait_for(task, 5)
+    assert "backend error" in store.turns(run_id)[-1]["text"]
+
+
+async def test_a_call_arriving_while_the_call_ends_is_refused(tmp_path, store, stub, monkeypatch):
+    from types import SimpleNamespace
+
+    url, _ = stub
+    release = asyncio.Event()
+    ran = []
+
+    async def slow(params):
+        await release.wait()
+        await params.result_callback({"ok": True})
+
+    async def booker(params):
+        ran.append(True)
+        await params.result_callback({"ok": True})
+
+    async with FakeLive() as fake:
+        call, twilio, task = await start(tmp_path, store, fake, url)
+        call.tools.schemas["slow"] = SimpleNamespace(name="slow", handler=slow)
+        call.tools.schemas["book"] = SimpleNamespace(name="book", handler=booker)
+        await fake.emit(fn_call("a", "slow", {}))
+        await asyncio.sleep(0.05)
+        twilio.push({"event": "stop"})  # caller gone; drain waits on "slow"
+        await asyncio.sleep(0.1)
+        await fake.emit(fn_call("b", "book", {}))  # arrives during the drain
+        await asyncio.sleep(0.1)
+        release.set()
+        run_id = await asyncio.wait_for(task, 5)
+        assert not call.tools.tasks  # nothing left running after the call
+    assert ran == []  # never acted for a caller who is gone
+    rec = {c["name"]: c for c in store.tool_calls(run_id)}
+    assert rec["book"]["ok"] == 0 and "ending" in json.dumps(rec["book"]["result"])
+
+
+async def test_transfer_survives_twilio_stopping_the_stream_first(tmp_path, store, stub):
+    url, _ = stub
+    agent = agent_with_tools(tmp_path, url)
+    agent.spec.transfer = TransferSpec(number="+13135550199")
+    twilio = FakeTwilio()
+    hangups = []
+
+    async def do_transfer(number):
+        twilio.push({"event": "stop"})  # Twilio tears the stream down before we return
+        await asyncio.sleep(0.2)
+        return True
+
+    async def end_call():
+        hangups.append(True)
+
+    async with FakeLive() as fake:
+        call = LiveCall(
+            agent,
+            TwilioLine(twilio, "MZ", end_call=end_call),
+            store,
+            channel="phone",
+            session=LiveSession(url=fake.url),
+            do_transfer=do_transfer,
+        )
+        task = asyncio.create_task(call.run())
+        await until(lambda: fake.of("session.instructions.append"))
+        await fake.emit(fn_call("t1", "transfer_call", {}))
+        run_id = await asyncio.wait_for(task, 5)
+    assert hangups == []
+    assert store.turns(run_id)[-1]["text"] == "Call ended: transferred to a person."
+
+
+async def test_a_refused_transfer_still_hangs_up_at_the_carrier(tmp_path, store, stub):
+    url, _ = stub
+    agent = agent_with_tools(tmp_path, url)
+    agent.spec.transfer = TransferSpec(number="+13135550199")
+    twilio = FakeTwilio()
+    hangups = []
+
+    async def do_transfer(number):
+        return False
+
+    async def end_call():
+        hangups.append(True)
+
+    async with FakeLive() as fake:
+        call = LiveCall(
+            agent,
+            TwilioLine(twilio, "MZ", end_call=end_call),
+            store,
+            channel="phone",
+            session=LiveSession(url=fake.url),
+            do_transfer=do_transfer,
+        )
+        task = asyncio.create_task(call.run())
+        await until(lambda: fake.of("session.instructions.append"))
+        await fake.emit(fn_call("t1", "transfer_call", {}))
+        await until(lambda: fake.of("response.item.create"))
+        twilio.push({"event": "stop"})
+        await asyncio.wait_for(task, 5)
+    assert hangups == [True]
 
 
 def test_error_classification_is_an_explicit_list():
@@ -256,6 +360,7 @@ def test_error_classification_is_an_explicit_list():
     assert not is_backend_error({"code": "responses_validation_failed"})
     assert not is_backend_error({"code": "conversation_already_has_active_response"})
     assert not is_backend_error({"code": "invalid_value", "message": "bad delegation_id"})
+    assert is_backend_error({"type": "server_error", "code": None})
 
 
 async def test_a_slow_tool_does_not_freeze_the_agent(tmp_path, store, stub):

@@ -253,10 +253,7 @@ class LiveCall:
 
     def _caller_left(self) -> None:
         """The caller is gone: end the call, and stop waiting for audio nobody will hear."""
-        transferred = any(
-            c["name"] == "transfer_call" and c["ok"] for c in self.store.tool_calls(self.run_id)
-        )
-        self.end(TRANSFERRED if transferred else "caller hung up")
+        self.end(TRANSFERRED if self._transferred() else "caller hung up")
         self.line.gone()
 
     async def _cap(self) -> None:
@@ -347,14 +344,28 @@ class LiveCall:
                 t.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
             if self.tools:
+                # A platform ending (cap, lost connection, backend error) with no transfer
+                # in flight: close the line first, so the caller does not sit in silence
+                # while tools finish.
+                if self.ended_by not in CALL_ENDINGS and not self.tools.transfer_started:
+                    await self.line.hang_up()
                 await self.tools.drain()
+                # Decide only now: Twilio can end the stream before the transfer request
+                # returns, so the stop looked like the caller hanging up.
+                if self._transferred():
+                    self.ended_by = TRANSFERRED
             closed = await s.close()
             for client in self._mcp_clients:
                 with contextlib.suppress(Exception):
                     await client.close()
             # Flush only now: transcript deltas for the last words arrive until close.
             self.turns.flush()
-            await self.line.hang_up(carrier=self.ended_by != TRANSFERRED)
+            # A transfer that may have reached Twilio (succeeded, or cut off mid-request)
+            # keeps the call open; one that cleanly failed does not.
+            in_flight = (
+                bool(self.tools and self.tools.transfer_started) and not self._transfer_refused()
+            )
+            await self.line.hang_up(carrier=self.ended_by != TRANSFERRED and not in_flight)
             if started_at is not None:
                 seconds = ((closed or {}).get("usage") or {}).get("seconds")
                 if seconds is None:
@@ -373,6 +384,18 @@ class LiveCall:
             self.store.end_run(self.run_id, status)
             logger.info(f"run {self.run_id} ended: {why}")
         return self.run_id
+
+    def _transferred(self) -> bool:
+        return any(
+            c["name"] == "transfer_call" and c["ok"] for c in self.store.tool_calls(self.run_id)
+        )
+
+    def _transfer_refused(self) -> bool:
+        calls = [c for c in self.store.tool_calls(self.run_id) if c["name"] == "transfer_call"]
+        return bool(calls) and all(
+            not c["ok"] and isinstance(c["result"], dict) and c["result"].get("ok") is False
+            for c in calls
+        )
 
     async def _play_out(self) -> None:
         """Wait for the agent's last words to play. Audio can still be arriving when the
