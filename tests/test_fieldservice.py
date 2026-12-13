@@ -176,7 +176,7 @@ def test_example_agent_and_scenarios_load():
     assert {t.name for t in agent.spec.tools} == {"check_availability", "book_appointment"}
     load_business(agent.path)
     scenarios = load_scenarios(agent)
-    assert len(scenarios) == 7
+    assert len(scenarios) == 8
     tomorrow = next(s for s in scenarios if s.name == "tomorrow")
     booked = next(e for e in tomorrow.expect_tools if e.name == "book_appointment")
     assert "{date:" not in booked.args["date"]

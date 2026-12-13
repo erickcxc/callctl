@@ -30,7 +30,7 @@ from loguru import logger
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from callctl.spec import Agent
-from callctl.store import Store
+from callctl.store import PLATFORM_HANGUP, Store
 
 GEMINI = "https://generativelanguage.googleapis.com/v1beta"
 CALLER_MODEL = "gemini-3.8-flash"
@@ -58,6 +58,9 @@ class CallerSpec(BaseModel):
     voice: str = "Kore"
     number: str = "+13135550142"  # caller ID the agent sees
     noise: float = Field(0.0, ge=0, le=0.2)  # background noise level, 0 to 0.2
+    # False: once done, the caller goes quiet and waits for the business to hang up, as
+    # many real callers do. The agent (or the platform's silence limit) must end the call.
+    hangs_up: bool = True
 
 
 class ToolExpect(BaseModel):
@@ -89,7 +92,11 @@ class ScenarioSpec(BaseModel):
     caller: CallerSpec
     max_turns: int = Field(10, ge=1, le=30)
     expect_tools: list[ToolExpect] = Field(default_factory=list)
+    # True: the agent itself must hang up (a successful end_call). False: the caller must.
     ended_by_agent: bool | None = None
+    # True: the line must close from the business side, by the agent or the platform's own
+    # limits (silence, call cap). Use with a caller who never hangs up.
+    closed_by_business: bool | None = None
     checks: list[CheckSpec] = Field(default_factory=list)
     pass_probability: float = Field(0.7, gt=0.5, lt=1)
 
@@ -210,10 +217,7 @@ async def caller_line(
         f"Facts you know (share only when asked):\n{facts}\n"
         f"How you behave on this call:\n{behavior}"
     )
-    contents = [
-        {"role": "user" if who == "agent" else "model", "parts": [{"text": text}]}
-        for who, text in history
-    ]
+    contents = _caller_contents(history)
     data = await _gemini_post(
         session,
         f"models/{CALLER_MODEL}:generateContent",
@@ -236,6 +240,27 @@ async def caller_line(
     )
     parts = data.get("candidates", [{}])[0].get("content", {}).get("parts", [])
     return " ".join(p.get("text", "") for p in parts).strip() or HANGUP
+
+
+AGENT_SILENT = "(The agent says nothing.)"
+
+
+def _caller_contents(history: list[tuple[str, str]]) -> list[dict]:
+    """The call so far, as the caller model sees it: the agent is the user, the caller is
+    the model. Pieces of one side's speech are joined, and the request always ends on the
+    agent, since Gemini rejects one that ends on the model's own turn."""
+    merged: list[list[str]] = []
+    for who, text in history:
+        if merged and merged[-1][0] == who:
+            merged[-1][1] = f"{merged[-1][1]} {text}"
+        else:
+            merged.append([who, text])
+    if not merged or merged[-1][0] != "agent":
+        merged.append(["agent", AGENT_SILENT])
+    return [
+        {"role": "user" if who == "agent" else "model", "parts": [{"text": text}]}
+        for who, text in merged
+    ]
 
 
 async def caller_voice(
@@ -410,10 +435,11 @@ async def simulate(
     call_sid = "CAsim" + uuid.uuid4().hex[:24]
     token = app.state.tokens.mint(call_sid)
     history: list[tuple[str, str]] = []
-    agent_hung_up = False
+    server_closed = False
     caller_hung_up = False
     last_agent_audio = 0.0
     agent_spoke = False
+    sim_closed = False
     speaking = asyncio.Lock()
 
     try:
@@ -458,7 +484,7 @@ async def simulate(
                         await asyncio.sleep(FRAME_MS / 1000)
 
             async def receive_loop() -> None:
-                nonlocal last_agent_audio, agent_spoke, agent_hung_up
+                nonlocal last_agent_audio, agent_spoke, server_closed
                 try:
                     async for raw in ws:
                         msg = json.loads(raw)
@@ -467,7 +493,9 @@ async def simulate(
                             agent_spoke = True
                 except websockets.ConnectionClosed:
                     pass
-                agent_hung_up = not caller_hung_up
+                # Only the server closing the line counts as the business closing it. The
+                # simulator closing it (caller hung up, out of turns, done waiting) does not.
+                server_closed = not (caller_hung_up or sim_closed)
 
             silence = asyncio.create_task(silence_loop())
             receiver = asyncio.create_task(receive_loop())
@@ -485,12 +513,14 @@ async def simulate(
                     await asyncio.sleep(0.05)
                 return True  # agent stayed silent; let the caller speak
 
+            async def wait_line_closed(limit: float) -> None:
+                start = time.monotonic()
+                while time.monotonic() - start < limit and not receiver.done():
+                    await asyncio.sleep(0.1)
+
             def agent_text() -> str:
                 run = _current_run(store, ended, sc, started)
-                if not run:
-                    return ""
-                turns = [t for t in store.turns(run) if t["role"] == "agent"]
-                return turns[-1]["text"] if turns else ""
+                return _agent_reply(store, run) if run else ""
 
             started = time.monotonic()
             turn = 0
@@ -510,7 +540,11 @@ async def simulate(
                     else await caller_line(session, sc, history, meter)
                 )
                 if HANGUP in line:
-                    caller_hung_up = True
+                    if sc.caller.hangs_up:
+                        caller_hung_up = True
+                    else:
+                        # Stay on the line, silent, until it closes or the wait runs out.
+                        await wait_line_closed(_quiet_wait(agent))
                     break
                 history.append(("caller", line))
                 pcm = await caller_voice(session, line, sc.caller.voice, meter, cache)
@@ -520,6 +554,7 @@ async def simulate(
 
             silence.cancel()
             if not receiver.done():
+                sim_closed = True
                 await ws.send(json.dumps({"event": "stop", "streamSid": stream_sid}))
                 await ws.close()
             await asyncio.wait([receiver], timeout=5)
@@ -532,7 +567,30 @@ async def simulate(
         await serving
 
     run_id = ended.get("run")
-    return await grade(sc, store, run_id, agent_hung_up, session, meter, graders)
+    closer = "server" if server_closed else "caller" if caller_hung_up else "simulator"
+    return await grade(sc, store, run_id, closer, session, meter, graders)
+
+
+def _agent_reply(store: Store, run_id: str) -> str:
+    """Everything the agent has said since the caller last spoke. Speech-to-speech models
+    can record one reply as several turns; the caller hears all of them."""
+    reply: list[str] = []
+    for t in store.turns(run_id):
+        if t["role"] == "caller":
+            reply = []
+        elif t["role"] == "agent":
+            reply.append(t["text"].strip())
+    return " ".join(p for p in reply if p)
+
+
+def _quiet_wait(agent: Agent) -> float:
+    """How long a silent caller waits for the line to close before giving up: past the
+    platform's latest possible hang-up (a quiet spell, then the check-in backstop) with
+    room for the agent's own goodbye and the line to close."""
+    from callctl.engine import CHECK_IN_GRACE_SECS
+
+    secs = agent.spec.end_call.silence_secs or 30
+    return secs * 2 + CHECK_IN_GRACE_SECS + 20
 
 
 def _current_run(store: Store, ended: dict, sc: ScenarioSpec, started: float) -> str | None:
@@ -551,11 +609,30 @@ def _arg_ok(expected: Any, actual: Any) -> bool:
     return str(expected).lower() in str(actual).lower()
 
 
+def _ended_by(store: Store, run_id: str, calls: list[dict], closer: str) -> str:
+    """Who ended the call, from what really happened, never from what was expected:
+    "agent" (a successful end_call), "error" (the engine failed), "platform" (the business
+    side closed the line without an end_call: the silence limit or the call cap),
+    "caller" (the simulated caller hung up) or "nobody" (the simulator gave up: out of
+    turns, or done waiting). The platform's safety net is never credited to the agent,
+    and a call nobody ended is never credited to the caller."""
+    if any(c["name"] == "end_call" and c["ok"] for c in calls):
+        return "agent"
+    if store.run_status(run_id) == "error":
+        return "error"
+    hung_up = any(
+        t["role"] == "system" and t["text"].startswith(PLATFORM_HANGUP) for t in store.turns(run_id)
+    )
+    if closer == "server" or hung_up:
+        return "platform"
+    return "caller" if closer == "caller" else "nobody"
+
+
 async def grade(
     sc: ScenarioSpec,
     store: Store,
     run_id: str | None,
-    agent_hung_up: bool,
+    closer: str,
     session: aiohttp.ClientSession,
     meter: Meter,
     graders: tuple[str, ...] = ("gemini",),
@@ -596,13 +673,21 @@ async def grade(
                     "detail": last["result"],
                 }
             )
+    who = _ended_by(store, run_id, calls, closer)
     if sc.ended_by_agent is not None:
-        agent_ended = any(c["name"] == "end_call" and c["ok"] for c in calls) or agent_hung_up
         results.append(
             {
                 "check": "agent ended the call" if sc.ended_by_agent else "caller ended the call",
-                "passed": agent_ended == sc.ended_by_agent,
-                "detail": agent_ended,
+                "passed": (who == "agent") if sc.ended_by_agent else (who == "caller"),
+                "detail": who,
+            }
+        )
+    if sc.closed_by_business is not None:
+        results.append(
+            {
+                "check": "line closed by the business",
+                "passed": (who in ("agent", "platform")) == sc.closed_by_business,
+                "detail": who,
             }
         )
 

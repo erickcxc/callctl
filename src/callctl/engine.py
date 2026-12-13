@@ -23,7 +23,7 @@ from pipecat.transports.base_transport import BaseTransport
 from callctl import providers
 from callctl.cost import UsageObserver
 from callctl.spec import Agent
-from callctl.store import Store, now
+from callctl.store import CHECK_IN, PLATFORM_HANGUP, Store, now
 from callctl.tools import ToolConfigError, build_tools
 
 CONNECTED = "(The call has connected.)"
@@ -51,6 +51,124 @@ async def call_timer(worker, agent: Agent, run_id: str, sleep=asyncio.sleep) -> 
     await sleep(cap - elapsed)
     logger.info(f"run {run_id}: max duration reached, ending")
     await worker.queue_frame(EndFrame())
+
+
+# How long the agent gets to answer the check-in before the line closes anyway, in case
+# the model answers the note with nothing and the idle timer (which restarts only when
+# the agent speaks) never fires again.
+CHECK_IN_GRACE_SECS = 20
+
+
+def quiet_note(agent: Agent, secs: int) -> str:
+    """The note for a quiet caller, worded for the tools this agent really has."""
+    close = (
+        "say a short goodbye and call end_call"
+        if agent.spec.end_call.tool
+        else "say a short goodbye"
+    )
+    return (
+        f"(The caller has said nothing for {secs} seconds. If the conversation is finished,"
+        f" {close}. Otherwise ask once, briefly, if they are still there.)"
+    )
+
+
+class SilenceWatch:
+    """Hang up on a caller who has gone quiet (#4).
+
+    Pipecat's idle timer fires once the agent has finished speaking and the caller has
+    said nothing for agent.silence_timeout seconds. The first quiet spell gives the agent a
+    note so it can close the call itself (a goodbye it forgot, or a check that the caller
+    is still there). A second one, with no caller words between, ends the call. If the
+    agent answers the note with nothing, a backstop ends the call after silence_secs plus
+    a grace period. Providers that can't take a note mid-call get no check: their timeout
+    is already doubled, and the first quiet spell ends the call. Only caller words reset
+    the watch, so line noise or a cough does not buy endless check-ins.
+    """
+
+    def __init__(self, worker, agent: Agent, store: Store, run_id: str) -> None:
+        self.worker, self.agent, self.store, self.run_id = worker, agent, store, run_id
+        self.checked = False
+        self.ended = False
+        self._backstop: asyncio.Task | None = None
+
+    def on_caller(self) -> None:
+        """The caller said something (a real transcript, not just sound)."""
+        self.checked = False
+        self._cancel_backstop()
+
+    def on_caller_sound(self) -> None:
+        """The caller started a turn. It may be words or noise, so the check-in stays
+        spent; but the backstop must never hang up on someone mid-sentence. If the turn
+        was only noise, Pipecat restarts the idle timer and the next idle ends the call."""
+        self._cancel_backstop()
+
+    def _cancel_backstop(self) -> None:
+        task = self._backstop
+        if task and not task.done() and task is not asyncio.current_task():
+            task.cancel()
+        self._backstop = None
+
+    async def on_idle(self) -> str:
+        if self.ended:
+            return "ended"
+        secs = self.agent.spec.end_call.silence_secs
+        if self.agent.silence_checks and not self.checked:
+            self.checked = True
+            logger.info(f"run {self.run_id}: caller quiet for {secs}s, asking the agent")
+            self.store.add_turn(
+                self.run_id, "system", f"{CHECK_IN} caller quiet for {secs} seconds."
+            )
+            await self.worker.queue_frame(
+                LLMMessagesAppendFrame(
+                    [{"role": "user", "content": quiet_note(self.agent, secs)}], run_llm=True
+                )
+            )
+            delay = secs + CHECK_IN_GRACE_SECS
+            self._backstop = asyncio.create_task(self._end_later(delay))
+            return "checked"
+        return await self._end(f"caller silent for {secs * 2} seconds")
+
+    async def _end_later(self, delay: float) -> None:
+        await asyncio.sleep(delay)
+        await self._end(f"no answer for {delay:.0f} seconds after the check-in")
+
+    async def _end(self, why: str) -> str:
+        if self.ended:
+            return "ended"
+        self.ended = True
+        self._cancel_backstop()
+        logger.info(f"run {self.run_id}: {why}, ending")
+        self.store.add_turn(self.run_id, "system", f"{PLATFORM_HANGUP} {why}.")
+        await self.worker.queue_frame(EndFrame())
+        return "ended"
+
+    def stop(self) -> None:
+        self._cancel_backstop()
+
+
+def user_params(agent: Agent) -> LLMUserAggregatorParams:
+    """Turn settings for the caller side, including the quiet-caller timer."""
+    return LLMUserAggregatorParams(
+        vad_analyzer=SileroVADAnalyzer(), user_idle_timeout=agent.silence_timeout or 0
+    )
+
+
+def watch_silence(user_agg, silence: SilenceWatch) -> None:
+    """Feed the aggregator's turn events to the silence watch. Only real caller words
+    reset it; a turn that starts on noise and produces no transcript does not."""
+
+    @user_agg.event_handler("on_user_turn_idle")
+    async def _on_idle(_agg):
+        await silence.on_idle()
+
+    @user_agg.event_handler("on_user_turn_started")
+    async def _on_sound(_agg, *_args):
+        silence.on_caller_sound()
+
+    @user_agg.event_handler("on_user_turn_message_added")
+    async def _on_words(_agg, message):
+        if message.content and message.content != CONNECTED:
+            silence.on_caller()
 
 
 class EngineError(Exception):
@@ -129,7 +247,8 @@ async def run_session(
     # Realtime: local VAD only adds approximate turn frames so latency can be measured,
     # the model still decides turns server-side. Cascaded: VAD drives the turns.
     user_agg, assistant_agg = LLMContextAggregatorPair(
-        context, user_params=LLMUserAggregatorParams(vad_analyzer=SileroVADAnalyzer())
+        context,
+        user_params=user_params(agent),
     )
 
     if realtime:
@@ -145,6 +264,9 @@ async def run_session(
         params=PipelineParams(enable_metrics=True, enable_usage_metrics=True),
         observers=[latency, UsageObserver(store, run_id)],
     )
+
+    silence = SilenceWatch(worker, agent, store, run_id)
+    watch_silence(user_agg, silence)
 
     @latency.event_handler("on_latency_measured")
     async def _on_latency(_obs, seconds: float):
@@ -200,6 +322,7 @@ async def run_session(
         raise
     finally:
         timer.cancel()
+        silence.stop()
         for client in mcp_clients:
             try:
                 await client.close()
