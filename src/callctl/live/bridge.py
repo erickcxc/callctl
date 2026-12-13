@@ -25,11 +25,17 @@ from loguru import logger
 
 from callctl.live import protocol
 from callctl.live.session import LiveError, LiveSession
+from callctl.live.tools import DEFAULT_BACKEND, LiveTools
 from callctl.live.turns import Turn, TurnLog
 from callctl.spec import Agent
 from callctl.store import PLATFORM_HANGUP, Store
+from callctl.tools import ToolConfigError, build_tools
 
 DEFAULT_MODEL = "gpt-live-1"
+AGENT_ENDED = "agent ended the call"
+# Endings that are not the platform closing the line. Everything else is recorded with
+# the platform hang-up prefix, so graders never credit the agent for it.
+CALL_ENDINGS = {"caller hung up", "transferred to a person", AGENT_ENDED}
 GREET_NOW = "(The call has connected. Greet the caller now.)"
 PLAYOUT_TIMEOUT = 10.0  # longest wait for the agent's last words to finish playing
 
@@ -124,8 +130,10 @@ class LiveCall:
         caller: str | None = None,
         carrier: list[str] | None = None,
         session: LiveSession | None = None,
+        do_transfer=None,
     ) -> None:
         self.agent = agent
+        self.do_transfer = do_transfer
         self.line = line
         self.store = store
         self.channel = channel
@@ -138,13 +146,24 @@ class LiveCall:
         self.ended_by: str | None = None  # why the call ended, for the trace
         self._done = asyncio.Event()
         self._agent_spoke = asyncio.Event()
+        self.tools: LiveTools | None = None
+        self._mcp_clients: list = []
 
     def config(self) -> dict[str, Any]:
         rt = self.agent.spec.realtime
+        delegation = None
+        if self.tools and self.tools.schemas:
+            # The backend that runs tools reads the same rules for now; a short recorder
+            # prompt of its own replaces this in a later part.
+            delegation = self.tools.delegation(
+                self.agent.system_instruction(with_greeting=False, caller=self.caller),
+                rt.backend_reasoning,
+            )
         return protocol.session_config(
             model=self.model,
             instructions=self.agent.system_instruction(with_greeting=True, caller=self.caller),
             voice=rt.voice,
+            delegation=delegation,
         )
 
     def fingerprint(self) -> str:
@@ -155,10 +174,15 @@ class LiveCall:
             {
                 "engine": "direct",
                 "model": self.model,
+                "backend": self.backend_model,
                 "prompt": self.agent.prompt_text,
                 "spec": self.agent.spec.model_dump(mode="json"),
             }
         )
+
+    @property
+    def backend_model(self) -> str:
+        return self.agent.spec.realtime.backend_model or DEFAULT_BACKEND
 
     def _save_turn(self, turn: Turn) -> None:
         self.store.add_turn(self.run_id, turn.role, turn.text, at=turn.at)
@@ -167,6 +191,8 @@ class LiveCall:
         """Ask the call to end; the first reason given is the one recorded."""
         if self.ended_by is None:
             self.ended_by = why
+        if self.tools:
+            self.tools.ending = True
         self._done.set()
 
     # --- Live events -------------------------------------------------------------------
@@ -221,7 +247,10 @@ class LiveCall:
 
     def _caller_left(self) -> None:
         """The caller is gone: end the call, and stop waiting for audio nobody will hear."""
-        self.end("caller hung up")
+        transferred = any(
+            c["name"] == "transfer_call" and c["ok"] for c in self.store.tool_calls(self.run_id)
+        )
+        self.end("transferred to a person" if transferred else "caller hung up")
         self.line.gone()
 
     async def _cap(self) -> None:
@@ -253,6 +282,31 @@ class LiveCall:
         started_at: float | None = None
         tasks: list[asyncio.Task] = []
         try:
+            try:
+                schemas, self._mcp_clients = await build_tools(
+                    agent, self.store, self.run_id, self.channel, self.do_transfer, self.caller
+                )
+            except (ToolConfigError, OSError) as e:
+                status = "error"
+                self.end(f"tools: {e}")
+                raise LiveError(f"tools: {e}") from e
+            if schemas:
+                self.tools = LiveTools(
+                    s,
+                    schemas,
+                    self.store,
+                    self.run_id,
+                    self.backend_model,
+                    on_end_call=lambda: self.end(AGENT_ENDED),
+                    on_backend_failed=lambda: self.end("backend error"),
+                )
+                s.on("response.event", self.tools.on_response_event)
+                tools = self.tools
+
+                async def _on_error(event: dict[str, Any]) -> None:
+                    await tools.on_error(event.get("error") or event)
+
+                s.on("error", _on_error)
             try:
                 await s.start(self.config())
             except LiveError as e:
@@ -287,6 +341,9 @@ class LiveCall:
                 t.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
             closed = await s.close()
+            for client in self._mcp_clients:
+                with contextlib.suppress(Exception):
+                    await client.close()
             # Flush only now: transcript deltas for the last words arrive until close.
             self.turns.flush()
             await self.line.hang_up()
@@ -300,7 +357,7 @@ class LiveCall:
             if s.errors and not self._agent_spoke.is_set():
                 status = "error"
             why = self.ended_by or "unknown"
-            if why.startswith("caller"):
+            if why in CALL_ENDINGS:
                 self.store.add_turn(self.run_id, "system", f"Call ended: {why}.")
             else:
                 # The business side closed the line; graders must never credit the agent.
@@ -326,11 +383,12 @@ async def run_live_call(
     carrier: list[str] | None = None,
     session: LiveSession | None = None,
     end_call=None,
+    do_transfer=None,
 ) -> str | None:
     """Run one call on an accepted Twilio media-stream websocket. Returns the run id, also
     when the call failed (the run then ends with status "error" and says why)."""
     line = TwilioLine(ws, stream_sid, end_call)
-    call = LiveCall(agent, line, store, channel, caller, carrier, session)
+    call = LiveCall(agent, line, store, channel, caller, carrier, session, do_transfer)
     try:
         return await call.run()
     except Exception as e:

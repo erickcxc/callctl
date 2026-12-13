@@ -29,4 +29,6 @@ With `engine: direct`, callctl talks to OpenAI's Live API itself (`wss://api.ope
 - **Every ending is recorded with its cause:** the caller hanging up, the call cap, the server closing the session, or the connection dropping. If anything fails, the session is closed, the run is marked `error` and the call is hung up (on phone calls also through Twilio's API, in case the media stream is half open).
 - **Simulated calls play agent audio at talking speed** and answer marks and `clear` the way Twilio does, so turn timing in `callctl test` matches a real phone.
 
-Not built yet on this path: tools, the code-owned closing line, and the silence and safety timers. Until they land, use the default engine for anything that books.
+- **Tools run on a backend model.** GPT-Live hands tool use to a Responses model (`realtime.backend_model`, default `gpt-6-luna`; `realtime.backend_reasoning`, default `low`). callctl runs each call with the same handlers as the default engine (webhooks, MCP, `end_call`, `transfer_call`), records it, returns the output, and lets the backend continue only when no other call is waiting. A finished call delivered twice runs once. A backend error is retried once; a second one ends the call. Backend tokens are priced per call.
+
+Not built yet on this path: the code-owned closing line and the silence and safety timers. Until they land, use the default engine for anything that books.

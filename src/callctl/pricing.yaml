@@ -42,6 +42,14 @@ gpt-live-1.1:
   source: https://developers.openai.com/api/docs/pricing
   checked: 2026-12-10
 
+gpt-6-luna:
+  unit: tokens
+  text_in: 0.10
+  text_out: 0.50
+  source: https://platform.openai.com/docs/models/gpt-6-luna
+  checked: 2026-12-13
+  note: Default backend that runs tools for OpenAI Live on the direct engine. Cached input is cheaper; not modelled.
+
 twilio-us-outbound:
   unit: carrier_minute
   rate: 0.0140

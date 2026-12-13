@@ -222,6 +222,7 @@ def create_app(
                     caller=params.get("caller") or None,
                     carrier=carrier,
                     end_call=None if sim else (lambda: telephony.hang_up(call_sid)),
+                    do_transfer=None if sim else (lambda n: telephony.transfer(call_sid, n)),
                 )
             except Exception as e:
                 logger.error(f"phone session ended with error: {e}")
