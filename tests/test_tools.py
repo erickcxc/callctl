@@ -255,8 +255,28 @@ def test_join_spelled() -> None:
 
     assert join_spelled("M-E-N-D-E-S") == "Mendes"
     assert join_spelled("m e n d e s") == "Mendes"
-    assert join_spelled("O-'-B-R-I-E-N") == "O'brien"
     assert join_spelled("Van D-Y-K-E") == "Van Dyke"
+
+
+@pytest.mark.parametrize(
+    ("spoken", "saved"),
+    [
+        ("O-'-B-R-I-E-N", "O'Brien"),  # was saved as "O'brien"
+        ("o ' b r i e n", "O'Brien"),
+        ("D-'-A-N-G-E-L-O", "D'Angelo"),
+        ("McDonald", "McDonald"),  # already cased by the model: was "Mcdonald"
+        ("Smith-Jones", "Smith-Jones"),  # double-barreled: was "Smithjones"
+        ("S-M-I-T-H J-O-N-E-S", "Smith Jones"),
+        ("MENDES", "Mendes"),
+        ("de la cruz", "De La Cruz"),
+        ("A", "A"),
+        ("", ""),
+    ],
+)
+def test_join_spelled_keeps_name_shape(spoken: str, saved: str) -> None:
+    from callctl.tools import join_spelled
+
+    assert join_spelled(spoken) == saved
 
 
 async def test_end_call_held_once_when_outcome_missing(store) -> None:

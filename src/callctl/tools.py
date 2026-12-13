@@ -125,22 +125,42 @@ SPELL_NOTE = (
 )
 
 
+def _name_case(word: str) -> str:
+    """Case a name word. A word the caller or model already cased ('McDonald') is kept as
+    given; one case only ('MENDES', 'mendes') becomes 'Mendes'. A one-letter prefix before
+    an apostrophe takes its own capital: "O'BRIEN" -> "O'Brien", "d'angelo" -> "D'Angelo"."""
+    if not (word.isupper() or word.islower()):
+        return word
+    head, sep, rest = word.partition("'")
+    if sep and len(head) == 1 and rest:
+        return f"{head.upper()}'{_name_case(rest)}"
+    return "-".join(p[:1].upper() + p[1:].lower() for p in word.split("-"))
+
+
 def join_spelled(value) -> str:
-    """'M-E-N-D-E-S' or 'M E N D E S' -> 'Mendes'. 'Van D-Y-K-E' -> 'Van Dyke'."""
+    """'M-E-N-D-E-S' or 'M E N D E S' -> 'Mendes'. 'Van D-Y-K-E' -> 'Van Dyke'.
+    "O-'-B-R-I-E-N" -> "O'Brien". A word that arrives already joined passes through with
+    its hyphens and inner capitals ('Smith-Jones', 'McDonald')."""
     words: list[str] = []
     run = ""  # consecutive single letters spoken with spaces belong to one word
     for token in str(value).split():
-        letters = "".join(c for c in token if c.isalpha() or c == "'")
-        if len(letters) == 1 and "-" not in token:
-            run += letters
+        parts = token.split("-")
+        keep = [c for c in token if c.isalpha() or c in "'-"]
+        letters = "".join(c for c in keep if c != "-")
+        if len(parts) > 1 and all(len(p.strip(".,")) <= 1 for p in parts):
+            word = letters  # spelled with hyphens: 'D-Y-K-E'
+        elif len(letters) == 1:
+            run += letters  # spelled with spaces: one letter per token
             continue
+        else:
+            word = "".join(keep).strip("-")  # a whole word: keep its hyphens
         if run:
             words.append(run)
             run = ""
-        words.append(letters)
+        words.append(word)
     if run:
         words.append(run)
-    return " ".join(w[:1].upper() + w[1:].lower() for w in words if w)
+    return " ".join(_name_case(w) for w in words if w)
 
 
 def webhook_schema(tool: WebhookToolSpec, context: dict, record: Recorder) -> FunctionSchema:
