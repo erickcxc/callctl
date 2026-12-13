@@ -8,7 +8,7 @@ from typing import Any
 from loguru import logger
 from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema
 from pipecat.audio.vad.silero import SileroVADAnalyzer
-from pipecat.frames.frames import EndFrame, LLMRunFrame, TTSSpeakFrame
+from pipecat.frames.frames import EndFrame, LLMMessagesAppendFrame, LLMRunFrame, TTSSpeakFrame
 from pipecat.observers.user_bot_latency_observer import UserBotLatencyObserver
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.runner import PipelineRunner
@@ -27,6 +27,30 @@ from callctl.store import Store, now
 from callctl.tools import ToolConfigError, build_tools
 
 CONNECTED = "(The call has connected.)"
+
+
+WRAP_UP = (
+    "(One minute is left on this call. Finish what you are doing, confirm anything you"
+    " saved, and say a short goodbye.)"
+)
+
+
+async def call_timer(worker, agent: Agent, run_id: str, sleep=asyncio.sleep) -> None:
+    """End the call at the agent's cap, warning it one minute before. The note joins the
+    context without making the agent speak, so it never talks over the caller; the agent
+    reads it on its next reply."""
+    end = agent.spec.end_call
+    elapsed = 0
+    if end.wrap_up_at is not None:
+        await sleep(end.wrap_up_at)
+        elapsed = end.wrap_up_at
+        logger.info(f"run {run_id}: one minute left, telling the agent")
+        await worker.queue_frame(
+            LLMMessagesAppendFrame([{"role": "user", "content": WRAP_UP}], run_llm=False)
+        )
+    await sleep(end.max_duration_secs - elapsed)
+    logger.info(f"run {run_id}: max duration reached, ending")
+    await worker.queue_frame(EndFrame())
 
 
 class EngineError(Exception):
@@ -142,7 +166,7 @@ async def run_session(
 
     @user_agg.event_handler("on_user_turn_message_added")
     async def _on_user(_agg, message):
-        if message.content and message.content != CONNECTED:
+        if message.content and message.content not in (CONNECTED, WRAP_UP):
             at = caller_started[0] if caller_started else None
             store.add_turn(run_id, "caller", message.content, at=at)
         caller_started.clear()
@@ -164,12 +188,7 @@ async def run_session(
     async def _on_disconnected(_t, _client):
         await worker.cancel(reason="caller hung up")
 
-    async def _max_duration():
-        await asyncio.sleep(agent.spec.end_call.max_duration_secs)
-        logger.info(f"run {run_id}: max duration reached, ending")
-        await worker.queue_frame(EndFrame())
-
-    timer = asyncio.create_task(_max_duration())
+    timer = asyncio.create_task(call_timer(worker, agent, run_id))
     status = "completed"
     try:
         runner = PipelineRunner(handle_sigint=False)

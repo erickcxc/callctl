@@ -112,6 +112,20 @@ class EndCallSpec(BaseModel):
     max_duration_secs: int = Field(600, ge=30, le=3600)
     tool: bool = True  # let the agent hang up with the built-in end_call tool
 
+    @property
+    def wrap_up_at(self) -> int | None:
+        """Seconds into the call when the agent is told one minute is left. None for calls
+        capped at two minutes or less: there a warning would arrive before the call starts."""
+        return self.max_duration_secs - 60 if self.max_duration_secs > 120 else None
+
+
+def spoken_duration(secs: int) -> str:
+    """600 -> '10 minutes', 90 -> '90 seconds', 3600 -> '60 minutes'."""
+    if secs % 60:
+        return f"{secs} seconds"
+    mins = secs // 60
+    return f"{mins} minute" if mins == 1 else f"{mins} minutes"
+
 
 TOOL_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 BUILTIN_TOOLS = {"end_call", "transfer_call"}
@@ -414,6 +428,7 @@ class Agent(BaseModel):
             f" {hour} where the business is ({local.tzname()}). Work out any day the caller"
             " names (today, tomorrow, Tuesday) from this date, and say the date back when you"
             " confirm. "
+            f"{self._limit_line()}"
             "This is a live voice call. Keep replies short and spoken, one or two sentences. "
             "No lists, no markdown, no emojis. "
             "If you did not clearly hear or understand something, ask the caller to repeat it;"
@@ -445,6 +460,15 @@ class Agent(BaseModel):
         if self.spec.transfer:
             text += f" Call transfer_call when {self.spec.transfer.when}."
         return text
+
+    def _limit_line(self) -> str:
+        # Models have no clock during a call either. Without this, the cap cuts a call off
+        # mid-sentence with no goodbye and no read-back of what was saved.
+        end = self.spec.end_call
+        text = f"This call ends automatically after {spoken_duration(end.max_duration_secs)}."
+        if end.wrap_up_at is not None:
+            text += " You will get a note when one minute is left; then wrap up."
+        return text + " "
 
     def providers(self) -> list[tuple[Kind, str]]:
         """(kind, provider name) pairs this agent uses in its current mode."""
