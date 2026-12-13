@@ -12,6 +12,7 @@ How a call is graded:
 
 - **What the agent did, checked in code.** The saved record must hold the right name, address and urgency; out-of-scope calls must book nothing. No model involved.
 - **What the agent said, checked by a decision model.** Questions such as "in its first reply, did the agent tell the caller to shut off the main water valve?" go to `gemini-decision-1`, which returns a probability for each. A check passes at 0.7 or above. `--grader both` also asks Claude Haiku 5.5, for comparison.
+- **Who ended the call, honestly.** Only a successful `end_call` counts as the agent hanging up. The platform's silence limit or call cap shows as `platform`, an engine failure as `error`, the simulated caller as `caller`, and a call the simulator gave up on as `nobody`. A safety net catching a call is never scored as the agent doing its job. Set `caller.hangs_up: false` for a caller who says goodbye and waits, and `closed_by_business: true` to require the business side to close the line.
 - **Spend is capped.** The estimate prints first, `--max-usd` stops the run, and CI never places a paid call.
 
 The simulated caller's speech is cached, so a rerun mostly pays for the agent itself.

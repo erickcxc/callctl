@@ -125,6 +125,11 @@ def now() -> str:
     return datetime.now(UTC).isoformat(timespec="milliseconds")
 
 
+# Prefixes of the "system" turns the platform writes, so graders can tell them apart.
+PLATFORM_HANGUP = "The platform hung up:"
+CHECK_IN = "The platform checked in:"
+
+
 @dataclass
 class Run:
     id: str
@@ -176,6 +181,11 @@ class Store:
         """The feature flags that were in force on a call ({} if none were declared)."""
         row = self._db.execute("select flags from runs where id = ?", (run_id,)).fetchone()
         return json.loads(row[0]) if row and row[0] else {}
+
+    def run_status(self, run_id: str) -> str | None:
+        """How a call ended ("completed", "error", ...), or None while it is still open."""
+        row = self._db.execute("select status from runs where id = ?", (run_id,)).fetchone()
+        return row[0] if row else None
 
     def end_run(self, run_id: str, status: str = "completed") -> None:
         with self._db:

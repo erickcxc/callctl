@@ -113,7 +113,7 @@ class EndCallSpec(BaseModel):
     tool: bool = True  # let the agent hang up with the built-in end_call tool
     # Seconds the caller can stay quiet after the agent finishes speaking before the
     # platform steps in. 0 turns it off. See Agent.silence_timeout.
-    silence_secs: int = Field(15, le=120)
+    silence_secs: int = Field(30, le=120)
 
     @field_validator("silence_secs")
     @classmethod

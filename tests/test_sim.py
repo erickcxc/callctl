@@ -14,7 +14,7 @@ from callctl.sim import (
     to_phone,
 )
 from callctl.spec import load_agent
-from callctl.store import Store
+from callctl.store import CHECK_IN, PLATFORM_HANGUP, Store
 
 ROOT = Path(__file__).parent.parent
 
@@ -74,7 +74,7 @@ async def test_grade_hard_checks(store, monkeypatch) -> None:
     )
     store.add_tool_call(run_id, "end_call", {}, {}, True, 0)
     store.end_run(run_id)
-    r = await grade(sc, store, run_id, False, None, Meter())
+    r = await grade(sc, store, run_id, "server", None, Meter())
     by = {c["check"]: c["passed"] for c in r["results"]}
     assert by["book_estimate called"] and by["agent ended the call"] and by["valve_first"]
     assert by["quoted_price"] is False  # 0.9 yes on an expect-no check fails
@@ -127,19 +127,23 @@ def test_agent_reply_is_everything_since_the_caller_spoke(store) -> None:
 
 
 @pytest.mark.parametrize(
-    ("end_call", "platform", "server_closed", "who"),
+    ("end_call", "platform", "closer", "status", "who"),
     [
-        (True, False, True, "agent"),  # the agent hung up itself
-        (False, True, True, "platform"),  # the silence limit closed the line
-        (False, False, True, "platform"),  # server closed with no end_call: cap or error
-        (False, False, False, "caller"),
+        (True, False, "server", "completed", "agent"),  # the agent hung up itself
+        (False, True, "server", "completed", "platform"),  # the silence limit closed it
+        (False, False, "server", "completed", "platform"),  # the call cap, no end_call
+        (False, False, "server", "error", "error"),  # the engine crashed: not a pass
+        (False, False, "caller", "completed", "caller"),  # the caller hung up
+        (False, False, "simulator", "completed", "nobody"),  # out of turns or done waiting
+        (False, True, "simulator", "completed", "platform"),  # platform note beats the race
     ],
 )
 async def test_grading_says_who_really_ended_the_call(
-    store, end_call, platform, server_closed, who
+    store, end_call, platform, closer, status, who
 ) -> None:
     # A platform hang-up is the safety net working, not the agent doing its job. Counting
-    # it as "agent ended the call" would hide the defect the test exists to catch.
+    # it as "agent ended the call" would hide the defect the test exists to catch, and a
+    # call the simulator gave up on is nobody's hang-up.
     sc = ScenarioSpec.model_validate(
         {
             "name": "t",
@@ -151,11 +155,25 @@ async def test_grading_says_who_really_ended_the_call(
     run_id = store.start_run("a1", "sim")
     if end_call:
         store.add_tool_call(run_id, "end_call", {}, {}, True, 0)
+    store.add_turn(run_id, "system", f"{CHECK_IN} caller quiet for 30 seconds.")  # never counts
     if platform:
-        store.add_turn(run_id, "system", "Caller silent for 30 seconds; the platform hung up.")
-    store.end_run(run_id)
-    r = await grade(sc, store, run_id, server_closed, None, Meter())
+        store.add_turn(run_id, "system", f"{PLATFORM_HANGUP} caller silent for 60 seconds.")
+    store.end_run(run_id, status)
+    r = await grade(sc, store, run_id, closer, None, Meter())
     by = {c["check"]: c for c in r["results"]}
     assert by["agent ended the call"]["passed"] is (who == "agent")
     assert by["agent ended the call"]["detail"] == who
-    assert by["line closed by the business"]["passed"] is (who != "caller")
+    assert by["line closed by the business"]["passed"] is (who in ("agent", "platform"))
+
+
+async def test_caller_check_fails_when_nobody_hung_up(store) -> None:
+    # Before: an agent that kept asking questions until the simulator ran out of turns
+    # passed "caller ended the call".
+    sc = ScenarioSpec.model_validate(
+        {"name": "t", "caller": {"persona": "p", "opener": "o"}, "ended_by_agent": False}
+    )
+    run_id = store.start_run("a1", "sim")
+    store.end_run(run_id)
+    r = await grade(sc, store, run_id, "simulator", None, Meter())
+    (check,) = [c for c in r["results"] if c["check"] == "caller ended the call"]
+    assert check["passed"] is False and check["detail"] == "nobody"
