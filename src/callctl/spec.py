@@ -18,7 +18,7 @@ from pydantic import (
     model_validator,
 )
 
-from callctl.providers import Kind, names
+from callctl.providers import REGISTRY, Kind, names
 
 AGENTS_DIR = "agents"
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
@@ -111,6 +111,14 @@ class EndCallSpec(BaseModel):
 
     max_duration_secs: int = Field(600, ge=30, le=3600)
     tool: bool = True  # let the agent hang up with the built-in end_call tool
+
+
+def spoken_duration(secs: int) -> str:
+    """600 -> '10 minutes', 90 -> '90 seconds', 3600 -> '60 minutes'."""
+    if secs % 60:
+        return f"{secs} seconds"
+    mins = secs // 60
+    return f"{mins} minute" if mins == 1 else f"{mins} minutes"
 
 
 TOOL_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
@@ -414,6 +422,7 @@ class Agent(BaseModel):
             f" {hour} where the business is ({local.tzname()}). Work out any day the caller"
             " names (today, tomorrow, Tuesday) from this date, and say the date back when you"
             " confirm. "
+            f"{self._limit_line()}"
             "This is a live voice call. Keep replies short and spoken, one or two sentences. "
             "No lists, no markdown, no emojis. "
             "If you did not clearly hear or understand something, ask the caller to repeat it;"
@@ -445,6 +454,27 @@ class Agent(BaseModel):
         if self.spec.transfer:
             text += f" Call transfer_call when {self.spec.transfer.when}."
         return text
+
+    @property
+    def wrap_up_at(self) -> int | None:
+        """Seconds into the call when the agent is told one minute is left. None when the
+        cap is two minutes or less (the warning would come in the first minute) or when the
+        realtime provider can't take a note mid-call."""
+        cap = self.spec.end_call.max_duration_secs
+        if cap <= 120:
+            return None
+        if self.spec.mode == "realtime" and not REGISTRY[self.spec.realtime.provider].midcall_notes:
+            return None
+        return cap - 60
+
+    def _limit_line(self) -> str:
+        # Models have no clock during a call either. Without this, the cap cuts a call off
+        # mid-sentence with no goodbye and no read-back of what was saved.
+        cap = self.spec.end_call.max_duration_secs
+        text = f"This call ends automatically after {spoken_duration(cap)}."
+        if self.wrap_up_at is not None:
+            text += " You will get a note when one minute is left; then wrap up."
+        return text + " "
 
     def providers(self) -> list[tuple[Kind, str]]:
         """(kind, provider name) pairs this agent uses in its current mode."""

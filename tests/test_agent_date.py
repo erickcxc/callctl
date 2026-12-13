@@ -92,3 +92,96 @@ def test_example_agent_has_a_timezone():
 
     a = load_agent("front-desk", Path(__file__).parent.parent)
     assert a.spec.timezone == "America/Detroit"
+
+
+# The call cap. Models have no clock, so the agent is told the cap up front and warned
+# one minute before it, instead of being cut off mid-sentence.
+
+
+def test_agent_is_told_its_call_limit(tmp_path):
+    text = agent(tmp_path, timezone="America/Detroit").system_instruction(now=FRIDAY_NIGHT_UTC)
+    assert "This call ends automatically after 10 minutes." in text
+    assert "note when one minute is left" in text
+    assert text.index("Right now it is") < text.index("This call ends") < text.index("live voice")
+
+
+@pytest.mark.parametrize(
+    ("secs", "said", "warned"),
+    [(90, "90 seconds", False), (120, "2 minutes", False), (180, "3 minutes", True)],
+)
+def test_short_caps_skip_the_warning(tmp_path, secs, said, warned):
+    a = agent(tmp_path, timezone="America/Detroit", end_call={"max_duration_secs": secs})
+    text = a.system_instruction(now=FRIDAY_NIGHT_UTC)
+    assert f"ends automatically after {said}." in text
+    assert ("one minute is left" in text) is warned
+
+
+class FakeWorker:
+    def __init__(self):
+        self.frames: list = []
+
+    async def queue_frame(self, frame):
+        self.frames.append(frame)
+
+
+async def test_timer_warns_then_ends(tmp_path):
+    from pipecat.frames.frames import EndFrame, LLMMessagesAppendFrame
+
+    from callctl.engine import WRAP_UP, call_timer
+
+    slept: list[float] = []
+
+    async def sleep(secs):
+        slept.append(secs)
+
+    worker = FakeWorker()
+    await call_timer(worker, agent(tmp_path), "r1", sleep=sleep)
+    assert slept == [540, 60]  # warned at 9:00, ended at 10:00
+    note, end = worker.frames
+    assert isinstance(note, LLMMessagesAppendFrame)
+    assert note.messages == [{"role": "user", "content": WRAP_UP}]
+    assert note.run_llm is False  # never makes the agent talk over the caller
+    assert isinstance(end, EndFrame)
+
+
+async def test_timer_without_warning_just_ends(tmp_path):
+    from pipecat.frames.frames import EndFrame
+
+    from callctl.engine import call_timer
+
+    slept: list[float] = []
+
+    async def sleep(secs):
+        slept.append(secs)
+
+    worker = FakeWorker()
+    await call_timer(worker, agent(tmp_path, end_call={"max_duration_secs": 90}), "r1", sleep)
+    assert slept == [90]
+    assert [type(f) for f in worker.frames] == [EndFrame]
+
+
+async def test_openai_live_is_not_promised_a_note_it_cannot_get(tmp_path):
+    # Pipecat's OpenAI Live service sends only the starting context, so a mid-call note
+    # would never arrive. The agent is told the cap, not promised a warning.
+    from pipecat.frames.frames import EndFrame
+
+    from callctl.engine import call_timer
+
+    a = agent(tmp_path, mode="realtime", realtime={"provider": "openai-live"})
+    text = a.system_instruction(now=FRIDAY_NIGHT_UTC)
+    assert "ends automatically after 10 minutes." in text
+    assert "one minute is left" not in text
+    slept: list[float] = []
+
+    async def sleep(secs):
+        slept.append(secs)
+
+    worker = FakeWorker()
+    await call_timer(worker, a, "r1", sleep)
+    assert slept == [600]
+    assert [type(f) for f in worker.frames] == [EndFrame]
+
+
+def test_gemini_live_gets_the_note(tmp_path):
+    a = agent(tmp_path, mode="realtime", realtime={"provider": "gemini-live"})
+    assert a.wrap_up_at == 540

@@ -27,6 +27,9 @@ class Provider:
     extra: str | None  # `uv sync --extra <extra>` when the module is missing
     build: Callable[[dict[str, Any], str], Any]  # (options, system_instruction) -> service
     note: str = ""
+    # Whether a message added to the context mid-call reaches the model. Pipecat's OpenAI
+    # Live service sends only the context it starts with, so later notes never arrive.
+    midcall_notes: bool = True
 
     def key(self) -> str:
         value = os.environ.get(self.env)
@@ -174,6 +177,7 @@ _ALL = [
         None,
         _openai_live,
         "OpenAI Live (gpt-live-1), speech to speech",
+        midcall_notes=False,
     ),
     Provider("deepgram", "stt", "DEEPGRAM_API_KEY", "deepgram", "deepgram", _deepgram),
     Provider("openai-stt", "stt", "OPENAI_API_KEY", "openai", None, _openai_stt),
