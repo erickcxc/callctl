@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import wave
 from datetime import datetime, tzinfo
 from pathlib import Path
 from typing import Literal, NamedTuple
@@ -122,6 +123,95 @@ class CascadedSpec(BaseModel):
     tts: TtsSpec = Field(default_factory=TtsSpec)
 
 
+# The agent's own goodbye, and the "hold on" lines that mean it is waiting on the backend.
+# Checked only on a finished turn, so "take care" can tell itself from "take care of".
+DEFAULT_GOODBYE = (
+    r"\b(good ?bye|bye( now)?|take care(?! of)|have a (good|great|nice) (day|night|one|evening))\b"
+)
+DEFAULT_HOLD = r"\b(one moment|just a (moment|sec(ond)?)|hang on|bear with me)\b"
+
+
+CLIP_RATE = 24000  # the Live fixture API takes mono PCM16 at 24 kHz, whatever the session
+CLIP_MAX_SECS = 30
+
+
+def load_clip(agent_dir: Path, rel: str) -> bytes:
+    """A closing clip as raw mono PCM16 at 24 kHz. It must sit inside the agent's folder.
+    WAV is checked and unwrapped; .pcm and .raw are taken as raw PCM16."""
+    root = agent_dir.resolve()
+    path = (agent_dir / rel).resolve()
+    if not path.is_relative_to(root):
+        raise SpecError(f"closing clip {rel}: must be inside the agent's folder")
+    if not path.is_file():
+        raise SpecError(f"closing clip not found: {rel}")
+    data = path.read_bytes()
+    if data[:4] == b"RIFF":
+        try:
+            with wave.open(str(path), "rb") as w:
+                shape = (w.getnchannels(), w.getsampwidth(), w.getframerate())
+                if shape != (1, 2, CLIP_RATE):
+                    raise SpecError(
+                        f"closing clip {rel}: needs mono 16-bit 24 kHz WAV, got "
+                        f"{shape[0]} ch, {shape[1] * 8}-bit, {shape[2]} Hz"
+                    )
+                data = w.readframes(w.getnframes())
+        except (wave.Error, EOFError) as e:
+            raise SpecError(f"closing clip {rel}: not a PCM WAV file ({e})") from e
+    elif path.suffix.lower() not in (".pcm", ".raw"):
+        raise SpecError(f"closing clip {rel}: use a .wav, or raw PCM16 as .pcm or .raw")
+    if not data or len(data) % 2:
+        raise SpecError(f"closing clip {rel}: not PCM16 audio")
+    if len(data) / 2 / CLIP_RATE > CLIP_MAX_SECS:
+        raise SpecError(f"closing clip {rel}: longer than {CLIP_MAX_SECS} seconds")
+    return data
+
+
+class ClosingSpec(BaseModel):
+    """How a call ends when code, not the model, owns the hang-up (direct engine only).
+
+    After the outcome tool succeeds, the platform says `outcome` (unless the agent already
+    said goodbye) and hangs up once it has played. If the agent says goodbye but nothing
+    was recorded, the backend is nudged; if still nothing, `fallback` is said and the call
+    ends. A line plays from an audio clip when one exists, so the words are exact;
+    otherwise the agent is cued to read it.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    outcome: str | None = None  # said after the outcome is recorded
+    fallback: str | None = None  # said when the agent wraps up with nothing recorded
+    # Optional clips for those lines: WAV or raw PCM16, mono, 24 kHz, at most 30 s.
+    # Paths are relative to the agent's folder.
+    outcome_audio: str | None = None
+    fallback_audio: str | None = None
+    goodbye: str = DEFAULT_GOODBYE
+    hold: str = DEFAULT_HOLD
+
+    @field_validator("goodbye", "hold")
+    @classmethod
+    def _pattern(cls, v: str) -> str:
+        try:
+            rx = re.compile(v, re.IGNORECASE)
+        except re.error as e:
+            raise ValueError(f"not a valid regular expression: {e}") from e
+        # A pattern that matches everything would end or nudge every call.
+        if rx.search("") or rx.search("What is the address for the visit"):
+            raise ValueError("pattern matches ordinary speech; it must match only its phrases")
+        return v
+
+    @field_validator("outcome", "fallback")
+    @classmethod
+    def _line(cls, v: str | None) -> str | None:
+        if v is None:
+            return v
+        v = v.strip()
+        if not (1 <= len(v) <= 300):
+            raise ValueError("a closing line is 1 to 300 characters")
+        if "<" in v or ">" in v:
+            raise ValueError("a closing line cannot contain < or >")
+        return v
+
+
 class EndCallSpec(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -130,6 +220,7 @@ class EndCallSpec(BaseModel):
     # Seconds the caller can stay quiet after the agent finishes speaking before the
     # platform steps in. 0 turns it off. See Agent.silence_timeout.
     silence_secs: int = Field(30, le=120)
+    closing: ClosingSpec | None = None  # code-owned ending; engine: direct only
 
     @field_validator("silence_secs")
     @classmethod
@@ -366,6 +457,23 @@ class AgentSpec(BaseModel):
             raise ValueError(f"outcome.tool '{self.outcome.tool}' is not one of the agent's tools")
         return self
 
+    @model_validator(mode="after")
+    def _closing_needs_direct(self):
+        c = self.end_call.closing
+        if c is None:
+            return self
+        if self.mode != "realtime" or self.realtime.engine != "direct":
+            raise ValueError("end_call.closing needs mode: realtime with engine: direct")
+        if (c.outcome or c.fallback) and not self.outcome:
+            raise ValueError(
+                "closing lines need an outcome tool (outcome.tool) to know when to speak"
+            )
+        if c.outcome_audio and not c.outcome:
+            raise ValueError("outcome_audio needs the outcome line it speaks")
+        if c.fallback_audio and not c.fallback:
+            raise ValueError("fallback_audio needs the fallback line it speaks")
+        return self
+
     @field_validator("tools")
     @classmethod
     def _unique_tools(cls, v: list[WebhookToolSpec]) -> list[WebhookToolSpec]:
@@ -563,6 +671,10 @@ def load_agent(name_or_path: str, root: Path | None = None) -> Agent:
     except ValidationError as e:
         lines = [f"{'.'.join(str(p) for p in err['loc'])}: {err['msg']}" for err in e.errors()]
         raise SpecError(f"{spec_file}:\n  " + "\n  ".join(lines)) from e
+    closing = spec.end_call.closing
+    for clip in (closing.outcome_audio, closing.fallback_audio) if closing else ():
+        if clip:
+            load_clip(path, clip)  # a bad clip fails here, not at the first call
     prompt_file = path / spec.prompt
     if not prompt_file.exists():
         raise SpecError(f"prompt file not found: {prompt_file}")

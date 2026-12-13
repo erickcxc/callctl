@@ -11,8 +11,9 @@ is played back as received. callctl keeps the parts the API leaves to the client
 - The call cap, and a record of how and why the call ended.
 
 - Tools, run on the backend model GPT-Live delegates to (see tools.py).
+- With `end_call.closing`, the code-owned ending (see closing.py).
 
-The code-owned closing line and the safety timers build on this (see the plan).
+The safety timers build on this (see the plan).
 """
 
 from __future__ import annotations
@@ -26,10 +27,11 @@ from typing import Any
 from loguru import logger
 
 from callctl.live import protocol
+from callctl.live.closing import Closer
 from callctl.live.session import LiveError, LiveSession
 from callctl.live.tools import DEFAULT_BACKEND, LiveTools
 from callctl.live.turns import Turn, TurnLog
-from callctl.spec import Agent
+from callctl.spec import Agent, SpecError
 from callctl.store import PLATFORM_HANGUP, Store
 from callctl.tools import ToolConfigError, build_tools
 
@@ -153,6 +155,7 @@ class LiveCall:
         self._done = asyncio.Event()
         self._agent_spoke = asyncio.Event()
         self.tools: LiveTools | None = None
+        self.closer: Closer | None = None
         self._mcp_clients: list = []
 
     def config(self) -> dict[str, Any]:
@@ -214,10 +217,16 @@ class LiveCall:
         # as a person would stop mid-sentence.
         if self.line.playing:
             await self.line.clear()
+            if self.closer:
+                self.closer.on_barge_in()
         self.turns.add("caller", event.get("delta", ""), event.get("start_ms"), event.get("end_ms"))
+        if self.closer and event.get("delta"):
+            self.closer.on_caller_words()
 
     def _on_agent_words(self, event: dict[str, Any]) -> None:
         self.turns.add("agent", event.get("delta", ""), event.get("start_ms"), event.get("end_ms"))
+        if self.closer and event.get("delta"):
+            self.closer.on_agent_words(self.turns.open_text())
 
     def _on_closed(self, event: dict[str, Any]) -> None:
         self.end(f"session closed: {event.get('reason', 'unknown')}")
@@ -302,6 +311,7 @@ class LiveCall:
                     self.backend_model,
                     on_end_call=lambda: self.end(AGENT_ENDED),
                     on_backend_failed=lambda: self.end("backend error"),
+                    on_tool_done=lambda: self.closer.on_tool_done() if self.closer else None,
                 )
                 s.on("response.event", self.tools.on_response_event)
                 tools = self.tools
@@ -310,6 +320,28 @@ class LiveCall:
                     await tools.on_error(event.get("error") or event)
 
                 s.on("error", _on_error)
+            closing = agent.spec.end_call.closing
+            if closing:
+                try:
+                    self.closer = Closer(
+                        agent,
+                        closing,
+                        s,
+                        outcome_recorded=self._outcome_recorded,
+                        tools_busy=lambda: bool(self.tools and self.tools.busy),
+                        nudge=self.tools.nudge if self.tools else _no_nudge,
+                        play_out=self._play_out,
+                        agent_playing=lambda: self.line.playing,
+                        end=self.end,
+                    )
+                except (SpecError, OSError) as e:
+                    status = "error"
+                    self.end(f"closing: {e}")
+                    raise LiveError(f"closing: {e}") from e
+                closer = self.closer
+                s.on("session.output_audio.fixture.playing", closer.on_fixture_playing)
+                s.on("session.output_audio.fixture.played", closer.on_fixture_played)
+                s.on("error", lambda e: closer.on_error(e.get("error") or e))
             try:
                 await s.start(self.config())
             except LiveError as e:
@@ -329,7 +361,13 @@ class LiveCall:
                 asyncio.create_task(self._watch_session()),
             ]
             await self._done.wait()
-            if self.ended_by and not self.ended_by.startswith("caller") and not s.lost:
+            played = bool(self.closer and self.closer.played_out)
+            if (
+                self.ended_by
+                and not self.ended_by.startswith("caller")
+                and not s.lost
+                and not played
+            ):
                 # Let the agent's last words play out. The caller pump is still running,
                 # so Twilio's mark echoes arrive and this returns as soon as they do.
                 await self._play_out()
@@ -340,6 +378,9 @@ class LiveCall:
             self.end(f"platform error: {e}")
             raise
         finally:
+            if self.closer:
+                self.closer.stop()
+                tasks.extend(self.closer.tasks)
             for t in tasks:
                 t.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
@@ -350,6 +391,8 @@ class LiveCall:
                 if self.ended_by not in CALL_ENDINGS and not self.tools.transfer_started:
                     await self.line.hang_up()
                 await self.tools.drain()
+                if self.closer:
+                    self.closer.stop()  # a tool finishing in the drain must not reopen it
                 # Decide only now: Twilio can end the stream before the transfer request
                 # returns, so the stop looked like the caller hanging up.
                 if self._transferred():
@@ -385,6 +428,12 @@ class LiveCall:
             logger.info(f"run {self.run_id} ended: {why}")
         return self.run_id
 
+    def _outcome_recorded(self) -> bool:
+        oc = self.agent.spec.outcome
+        if oc is None:
+            return False
+        return any(c["name"] == oc.tool and c["ok"] for c in self.store.tool_calls(self.run_id))
+
     def _transferred(self) -> bool:
         return any(
             c["name"] == "transfer_call" and c["ok"] for c in self.store.tool_calls(self.run_id)
@@ -412,6 +461,10 @@ class LiveCall:
         await self.session.wait_closed()
         if self.session.lost:
             self.end("live connection lost")
+
+
+async def _no_nudge() -> bool:
+    return False
 
 
 async def run_live_call(

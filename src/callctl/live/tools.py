@@ -50,6 +50,14 @@ SAME_FAILURE_SECS = 2.0
 TOOL_TIMEOUT_SECS = 45.0
 # How long the end of a call waits for tools still running before cancelling them.
 TOOL_DRAIN_SECS = 10.0
+# Terminal events of a backend response; any of them means it is no longer under way.
+RESPONSE_DONE = {
+    "response.completed",
+    "response.failed",
+    "response.incomplete",
+    "response.cancelled",
+}
+RESPONDING_MAX = 30.0  # a response with no terminal event counts as over after this
 
 
 def responses_tool(schema: Any) -> dict[str, Any]:
@@ -116,6 +124,7 @@ class LiveTools:
         backend_model: str,
         on_end_call: Callable[[], None],
         on_backend_failed: Callable[[], None],
+        on_tool_done: Callable[[], None] | None = None,
     ) -> None:
         self.session = session
         self.schemas = {s.name: s for s in schemas}
@@ -124,12 +133,14 @@ class LiveTools:
         self.backend_model = backend_model
         self._llm = _LlmStub(on_end_call)
         self._on_backend_failed = on_backend_failed
+        self._on_tool_done = on_tool_done
         self.pending: dict[str, str] = {}  # call_id -> tool name, awaiting output
         self._done_calls: set[str] = set()
         self._priced: set[str] = set()
         self._retries = BACKEND_RETRIES
         self._last_failure: tuple[float, str, tuple[str, str]] = (-1e9, "", ("", ""))
         self.transfer_started = False
+        self._responding_since: float | None = None
         self.tasks: set[asyncio.Task] = set()
         self.ending = False  # set when the call is ending: start no new backend work
 
@@ -158,15 +169,18 @@ class LiveTools:
             if item.get("type") == "function_call":
                 # Never run a tool on the session's reader: a slow webhook would freeze
                 # the agent's audio, transcripts and barge-in until it returned.
-                task = asyncio.create_task(self._run(item))
+                task = asyncio.create_task(self._run_and_report(item))
                 self.tasks.add(task)
                 task.add_done_callback(self.tasks.discard)
-        elif kind in ("response.completed", "response.failed"):
+        elif kind == "response.created":
+            self._responding_since = time.monotonic()
+        elif kind in RESPONSE_DONE:
+            self._responding_since = None
             self._record_usage(inner.get("response") or {})
             if kind == "response.completed":
                 self._retries = BACKEND_RETRIES  # a retry is per failure, not per call
                 self._last_failure = (-1e9, "", ("", ""))
-            else:
+            elif kind == "response.failed":  # incomplete or cancelled is not a failure
                 response = inner.get("response") or {}
                 await self.on_error(
                     {
@@ -218,7 +232,33 @@ class LiveTools:
                     t.cancel()
                 await asyncio.gather(*pending, return_exceptions=True)
 
+    @property
+    def responding(self) -> bool:
+        """A backend response is under way. Expires on its own, so a lost terminal event
+        never disables the nudge for the rest of the call."""
+        since = self._responding_since
+        return since is not None and time.monotonic() - since < RESPONDING_MAX
+
+    @property
+    def busy(self) -> bool:
+        """A tool is running or a backend response is under way."""
+        return bool(self.tasks) or bool(self.pending) or self.responding
+
+    async def nudge(self) -> bool:
+        """Ask the backend to look at the conversation again (the wrap-up nudge). Not
+        while a call waits for its output (the API rejects that) or while a backend
+        response is already under way. True if the nudge was sent."""
+        if self.pending or self.ending or self.responding:
+            return False
+        await self.session.send({"type": "response.create", "event_id": protocol.event_id("rc")})
+        return True
+
     # --- running a call ------------------------------------------------------------------
+
+    async def _run_and_report(self, item: dict[str, Any]) -> None:
+        await self._run(item)
+        if self._on_tool_done:
+            self._on_tool_done()
 
     async def _run(self, item: dict[str, Any]) -> None:
         call_id = item.get("call_id") or item.get("id") or ""

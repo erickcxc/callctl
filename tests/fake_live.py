@@ -122,3 +122,28 @@ class FakeTwilio:
 
     def of(self, event: str) -> list[dict[str, Any]]:
         return [m for m in self.sent if m.get("event") == event]
+
+
+def fn_call(call_id: str, name: str, args: dict | str) -> dict:
+    arguments = args if isinstance(args, str) else json.dumps(args)
+    return {
+        "type": "response.event",
+        "delegation_id": "del_1",
+        "event": {
+            "type": "response.output_item.done",
+            "item": {
+                "type": "function_call",
+                "call_id": call_id,
+                "name": name,
+                "arguments": arguments,
+            },
+        },
+    }
+
+
+async def until(cond, timeout: float = 3.0) -> None:
+    for _ in range(int(timeout / 0.01)):
+        if cond():
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError("condition not met in time")

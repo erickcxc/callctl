@@ -12,7 +12,7 @@ import socket
 
 import pytest
 import uvicorn
-from fake_live import FakeLive, FakeTwilio
+from fake_live import FakeLive, FakeTwilio, fn_call, until
 
 from callctl.cost import price_run
 from callctl.live.bridge import LiveCall, TwilioLine
@@ -88,31 +88,6 @@ async def start(tmp_path, store, fake, url, agent=None):
             break
         await asyncio.sleep(0.01)
     return call, twilio, task
-
-
-def fn_call(call_id: str, name: str, args: dict | str) -> dict:
-    arguments = args if isinstance(args, str) else json.dumps(args)
-    return {
-        "type": "response.event",
-        "delegation_id": "del_1",
-        "event": {
-            "type": "response.output_item.done",
-            "item": {
-                "type": "function_call",
-                "call_id": call_id,
-                "name": name,
-                "arguments": arguments,
-            },
-        },
-    }
-
-
-async def until(cond, timeout: float = 3.0) -> None:
-    for _ in range(int(timeout / 0.01)):
-        if cond():
-            return
-        await asyncio.sleep(0.01)
-    raise AssertionError("condition not met in time")
 
 
 async def test_tools_are_declared_on_the_backend(tmp_path, store, stub):
