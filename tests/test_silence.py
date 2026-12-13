@@ -170,12 +170,16 @@ class FakeWatch:
     def __init__(self):
         self.idle = 0
         self.caller = 0
+        self.sound = 0
 
     async def on_idle(self):
         self.idle += 1
 
     def on_caller(self):
         self.caller += 1
+
+    def on_caller_sound(self):
+        self.sound += 1
 
 
 async def test_aggregator_events_reach_the_watch_and_noise_does_not_reset_it(tmp_path):
@@ -202,4 +206,43 @@ async def test_aggregator_events_reach_the_watch_and_noise_does_not_reset_it(tmp
     )
     await asyncio.sleep(0.05)
     assert watch.idle == 1
-    assert watch.caller == 1
+    assert watch.caller == 1  # only real words reset the check-in
+    assert watch.sound == 1  # any turn start stops the backstop
+
+
+async def test_caller_who_starts_talking_is_never_cut_off_by_the_backstop(
+    tmp_path, store, monkeypatch
+):
+    # The transcript (and so on_caller) arrives only at the end of a turn. A caller who
+    # starts a long answer just before the backstop is due must not be hung up on.
+    from pipecat.frames.frames import EndFrame
+
+    from callctl import engine
+
+    monkeypatch.setattr(engine, "CHECK_IN_GRACE_SECS", 0)
+    run = store.start_run("a1", "sim")
+    worker = FakeWorker()
+    watch = engine.SilenceWatch(worker, agent(tmp_path, end_call={"silence_secs": 5}), store, run)
+    watch.agent.spec.end_call.silence_secs = 0
+    assert await watch.on_idle() == "checked"
+    watch.on_caller_sound()  # starts talking; words not transcribed yet
+    await asyncio.sleep(0.05)
+    assert not any(isinstance(f, EndFrame) for f in worker.frames)
+    # It was only noise: the check-in stays spent, so the next quiet spell hangs up.
+    assert await watch.on_idle() == "ended"
+    assert store.turns(run)[-1]["text"].startswith(PLATFORM_HANGUP)
+
+
+async def test_backstop_hang_up_says_what_happened(tmp_path, store, monkeypatch):
+    from callctl import engine
+
+    monkeypatch.setattr(engine, "CHECK_IN_GRACE_SECS", 0)
+    run = store.start_run("a1", "sim")
+    watch = engine.SilenceWatch(
+        FakeWorker(), agent(tmp_path, end_call={"silence_secs": 5}), store, run
+    )
+    watch.agent.spec.end_call.silence_secs = 0
+    await watch.on_idle()
+    await asyncio.sleep(0.05)
+    assert "after the check-in" in store.turns(run)[-1]["text"]
+    assert watch._backstop is None

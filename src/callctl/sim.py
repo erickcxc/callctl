@@ -585,9 +585,12 @@ def _agent_reply(store: Store, run_id: str) -> str:
 
 def _quiet_wait(agent: Agent) -> float:
     """How long a silent caller waits for the line to close before giving up: past the
-    platform's silence limit (both quiet spells) with room for the agent's own goodbye."""
+    platform's latest possible hang-up (a quiet spell, then the check-in backstop) with
+    room for the agent's own goodbye and the line to close."""
+    from callctl.engine import CHECK_IN_GRACE_SECS
+
     secs = agent.spec.end_call.silence_secs or 30
-    return secs * 2 + 20
+    return secs * 2 + CHECK_IN_GRACE_SECS + 20
 
 
 def _current_run(store: Store, ended: dict, sc: ScenarioSpec, started: float) -> str | None:

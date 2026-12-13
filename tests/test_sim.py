@@ -90,7 +90,10 @@ def test_callers_hang_up_unless_told_to_wait() -> None:
     assert [s.name for s in waits] == ["waits-on-line"]
     assert waits[0].ended_by_agent is True
     # The silent caller outlasts both quiet spells, so a pass means the line really closed.
-    assert _quiet_wait(agent) > agent.spec.end_call.silence_secs * 2
+    from callctl.engine import CHECK_IN_GRACE_SECS
+
+    latest = agent.spec.end_call.silence_secs * 2 + CHECK_IN_GRACE_SECS  # backstop path
+    assert _quiet_wait(agent) >= latest + 15
 
 
 def test_caller_history_always_ends_on_the_agent() -> None:

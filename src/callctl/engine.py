@@ -96,9 +96,16 @@ class SilenceWatch:
         self.checked = False
         self._cancel_backstop()
 
+    def on_caller_sound(self) -> None:
+        """The caller started a turn. It may be words or noise, so the check-in stays
+        spent; but the backstop must never hang up on someone mid-sentence. If the turn
+        was only noise, Pipecat restarts the idle timer and the next idle ends the call."""
+        self._cancel_backstop()
+
     def _cancel_backstop(self) -> None:
-        if self._backstop and not self._backstop.done():
-            self._backstop.cancel()
+        task = self._backstop
+        if task and not task.done() and task is not asyncio.current_task():
+            task.cancel()
         self._backstop = None
 
     async def on_idle(self) -> str:
@@ -116,24 +123,22 @@ class SilenceWatch:
                     [{"role": "user", "content": quiet_note(self.agent, secs)}], run_llm=True
                 )
             )
-            self._backstop = asyncio.create_task(self._end_later(secs + CHECK_IN_GRACE_SECS))
+            delay = secs + CHECK_IN_GRACE_SECS
+            self._backstop = asyncio.create_task(self._end_later(delay))
             return "checked"
-        return await self._end(secs * 2)
+        return await self._end(f"caller silent for {secs * 2} seconds")
 
     async def _end_later(self, delay: float) -> None:
         await asyncio.sleep(delay)
-        self._backstop = None
-        await self._end(delay)
+        await self._end(f"no answer for {delay:.0f} seconds after the check-in")
 
-    async def _end(self, quiet: int | float) -> str:
+    async def _end(self, why: str) -> str:
         if self.ended:
             return "ended"
         self.ended = True
         self._cancel_backstop()
-        logger.info(f"run {self.run_id}: caller quiet for {quiet:.0f}s, ending")
-        self.store.add_turn(
-            self.run_id, "system", f"{PLATFORM_HANGUP} caller silent for {quiet:.0f} seconds."
-        )
+        logger.info(f"run {self.run_id}: {why}, ending")
+        self.store.add_turn(self.run_id, "system", f"{PLATFORM_HANGUP} {why}.")
         await self.worker.queue_frame(EndFrame())
         return "ended"
 
@@ -155,6 +160,10 @@ def watch_silence(user_agg, silence: SilenceWatch) -> None:
     @user_agg.event_handler("on_user_turn_idle")
     async def _on_idle(_agg):
         await silence.on_idle()
+
+    @user_agg.event_handler("on_user_turn_started")
+    async def _on_sound(_agg, *_args):
+        silence.on_caller_sound()
 
     @user_agg.event_handler("on_user_turn_message_added")
     async def _on_words(_agg, message):
