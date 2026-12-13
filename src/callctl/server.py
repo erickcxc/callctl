@@ -205,6 +205,30 @@ def create_app(
             await ws.close(code=1008)
             return
         direction = params.get("direction", "inbound")
+        channel = "sim" if sim else f"phone:{direction}"
+        carrier = None if sim else [f"twilio-us-{direction}", "twilio-media-streams"]
+        rt = agent.spec.realtime
+        if agent.spec.mode == "realtime" and rt.engine == "direct":
+            from callctl.live.bridge import run_live_call
+
+            live_run: str | None = None
+            try:
+                live_run = await run_live_call(
+                    agent,
+                    ws,
+                    call["stream_id"],
+                    store,
+                    channel=channel,
+                    caller=params.get("caller") or None,
+                    carrier=carrier,
+                    end_call=None if sim else (lambda: telephony.hang_up(call_sid)),
+                )
+            except Exception as e:
+                logger.error(f"phone session ended with error: {e}")
+            finally:
+                if on_call_end:
+                    on_call_end(live_run, call_sid)
+            return
         serializer = TwilioFrameSerializer(
             stream_sid=call["stream_id"],
             call_sid=call_sid,
@@ -232,9 +256,9 @@ def create_app(
                 agent,
                 transport,
                 store,
-                channel="sim" if sim else f"phone:{direction}",
+                channel=channel,
                 do_transfer=None if sim else do_transfer,
-                carrier=None if sim else [f"twilio-us-{direction}", "twilio-media-streams"],
+                carrier=carrier,
                 caller=params.get("caller") or None,
             )
         except Exception as e:

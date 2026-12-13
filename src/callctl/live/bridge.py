@@ -1,0 +1,338 @@
+"""A Twilio media stream wired straight to a GPT-Live session.
+
+Both sides carry 8 kHz mu-law, so caller audio is forwarded as received and agent audio
+is played back as received. callctl keeps the parts the API leaves to the client:
+
+- Playback tracking. GPT-Live has no end-of-speech event, so every chunk of agent audio
+  is followed by a Twilio `mark`; Twilio echoes a mark once that audio has played.
+- Barge-in. There is no server event to drop queued audio. When the caller is heard
+  while agent audio is still queued, Twilio is told to `clear` it.
+- The turn log, split only on speaker change, with audio-timeline timestamps.
+- The call cap, and a record of how and why the call ended.
+
+Tools, the code-owned closing and the safety timers build on this (see the plan).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import time
+from typing import Any
+
+from loguru import logger
+
+from callctl.live import protocol
+from callctl.live.session import LiveError, LiveSession
+from callctl.live.turns import Turn, TurnLog
+from callctl.spec import Agent
+from callctl.store import PLATFORM_HANGUP, Store
+
+DEFAULT_MODEL = "gpt-live-1"
+GREET_NOW = "(The call has connected. Greet the caller now.)"
+PLAYOUT_TIMEOUT = 10.0  # longest wait for the agent's last words to finish playing
+
+
+class TwilioLine:
+    """The Twilio side of one call: send agent audio, track what has played."""
+
+    def __init__(self, ws: Any, stream_sid: str, end_call=None) -> None:
+        self.ws = ws
+        self.stream_sid = stream_sid
+        self._end_call = end_call  # async () -> bool: carrier-side hang-up, phone only
+        self._sent = 0  # marks sent
+        self._played = 0  # marks echoed back by Twilio
+        self._drained = asyncio.Event()
+        self._drained.set()
+        self.closed = False
+
+    @property
+    def playing(self) -> bool:
+        """Agent audio has been sent that the caller has not heard yet."""
+        return self._played < self._sent
+
+    async def _send(self, msg: dict[str, Any]) -> None:
+        if self.closed:
+            return
+        try:
+            await self.ws.send_text(json.dumps(msg))
+        except Exception as e:
+            logger.debug(f"twilio send failed: {e}")
+            self.closed = True
+
+    async def play(self, payload_b64: str) -> None:
+        self._sent += 1
+        self._drained.clear()
+        await self._send(
+            {"event": "media", "streamSid": self.stream_sid, "media": {"payload": payload_b64}}
+        )
+        await self._send(
+            {"event": "mark", "streamSid": self.stream_sid, "mark": {"name": f"a{self._sent}"}}
+        )
+
+    def marked(self, name: str) -> None:
+        try:
+            n = int(name.removeprefix("a"))
+        except ValueError:
+            return
+        self._played = max(self._played, n)
+        if not self.playing:
+            self._drained.set()
+
+    def gone(self) -> None:
+        """The caller left: nothing queued will ever play, so nothing waits for it."""
+        self._played = self._sent
+        self._drained.set()
+
+    async def clear(self) -> None:
+        """Drop agent audio Twilio has queued but not played."""
+        await self._send({"event": "clear", "streamSid": self.stream_sid})
+        self._played = self._sent
+        self._drained.set()
+
+    async def wait_played(self, timeout: float) -> bool:
+        """Wait until every chunk sent so far has played. False on timeout."""
+        try:
+            await asyncio.wait_for(self._drained.wait(), timeout)
+            return True
+        except TimeoutError:
+            return False
+
+    async def hang_up(self) -> None:
+        """Close the media stream; with <Connect><Stream> and nothing after it in the
+        TwiML, Twilio then ends the call."""
+        if self.closed:
+            return
+        self.closed = True
+        with contextlib.suppress(Exception):
+            await self.ws.close()
+        if self._end_call:
+            with contextlib.suppress(Exception):
+                await self._end_call()
+
+
+class LiveCall:
+    """One phone or simulated call on the direct GPT-Live path."""
+
+    def __init__(
+        self,
+        agent: Agent,
+        line: TwilioLine,
+        store: Store,
+        channel: str,
+        caller: str | None = None,
+        carrier: list[str] | None = None,
+        session: LiveSession | None = None,
+    ) -> None:
+        self.agent = agent
+        self.line = line
+        self.store = store
+        self.channel = channel
+        self.caller = caller
+        self.carrier = carrier or []
+        self.session = session or LiveSession()
+        self.model = agent.spec.realtime.model or DEFAULT_MODEL
+        self.run_id = ""
+        self.turns = TurnLog(self._save_turn)
+        self.ended_by: str | None = None  # why the call ended, for the trace
+        self._done = asyncio.Event()
+        self._agent_spoke = asyncio.Event()
+
+    def config(self) -> dict[str, Any]:
+        rt = self.agent.spec.realtime
+        return protocol.session_config(
+            model=self.model,
+            instructions=self.agent.system_instruction(with_greeting=True, caller=self.caller),
+            voice=rt.voice,
+        )
+
+    def fingerprint(self) -> str:
+        """Hash of what defines this agent's behaviour (model, voice, prompt and settings),
+        not of the rendered instructions, which carry the clock and the caller's number
+        and so differ on every call."""
+        return protocol.fingerprint(
+            {
+                "engine": "direct",
+                "model": self.model,
+                "prompt": self.agent.prompt_text,
+                "spec": self.agent.spec.model_dump(mode="json"),
+            }
+        )
+
+    def _save_turn(self, turn: Turn) -> None:
+        self.store.add_turn(self.run_id, turn.role, turn.text, at=turn.at)
+
+    def end(self, why: str) -> None:
+        """Ask the call to end; the first reason given is the one recorded."""
+        if self.ended_by is None:
+            self.ended_by = why
+        self._done.set()
+
+    # --- Live events -------------------------------------------------------------------
+
+    async def _on_audio(self, event: dict[str, Any]) -> None:
+        delta = event.get("delta")
+        if delta:
+            self._agent_spoke.set()
+            await self.line.play(delta)
+
+    async def _on_caller_words(self, event: dict[str, Any]) -> None:
+        # The caller is talking. Anything of the agent's still queued is stale: drop it,
+        # as a person would stop mid-sentence.
+        if self.line.playing:
+            await self.line.clear()
+        self.turns.add("caller", event.get("delta", ""), event.get("start_ms"), event.get("end_ms"))
+
+    def _on_agent_words(self, event: dict[str, Any]) -> None:
+        self.turns.add("agent", event.get("delta", ""), event.get("start_ms"), event.get("end_ms"))
+
+    def _on_closed(self, event: dict[str, Any]) -> None:
+        self.end(f"session closed: {event.get('reason', 'unknown')}")
+
+    # --- Twilio events -----------------------------------------------------------------
+
+    async def _pump_caller(self) -> None:
+        """Read the Twilio stream until the call is torn down. Caller audio is forwarded
+        only while the call is live; marks and `stop` are handled to the very end, so the
+        wait for the agent's last words sees playback finish or the caller leave."""
+        try:
+            while True:
+                raw = await self.line.ws.receive_text()
+                msg = json.loads(raw)
+                kind = msg.get("event")
+                if kind == "media":
+                    payload = msg.get("media", {}).get("payload")
+                    if payload and not self._done.is_set():
+                        # Already base64 mu-law at 8 kHz: forward without re-encoding.
+                        await self.session.send(
+                            {"type": "session.input_audio.append", "audio": payload}
+                        )
+                elif kind == "mark":
+                    self.line.marked(msg.get("mark", {}).get("name", ""))
+                elif kind == "stop":
+                    self._caller_left()
+                    return
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:  # the socket closed under us
+            logger.debug(f"twilio stream ended: {e}")
+            self._caller_left()
+
+    def _caller_left(self) -> None:
+        """The caller is gone: end the call, and stop waiting for audio nobody will hear."""
+        self.end("caller hung up")
+        self.line.gone()
+
+    async def _cap(self) -> None:
+        await asyncio.sleep(self.agent.spec.end_call.max_duration_secs)
+        self.end("call cap reached")
+
+    # --- the call ----------------------------------------------------------------------
+
+    async def run(self) -> str:
+        """Run the call to the end. Whatever fails, the session is closed, the run is
+        ended with a reason, and the caller is not left on an open line."""
+        agent = self.agent
+        self.run_id = self.store.start_run(
+            agent.spec.name,
+            self.channel,
+            redact=tuple(agent.spec.privacy.redact),
+            flags=agent.spec.flags,
+        )
+        self.store.set_run_config(self.run_id, self.fingerprint())
+        logger.info(f"run {self.run_id} started (direct live): agent={agent.spec.name}")
+
+        s = self.session
+        s.on("session.output_audio.delta", self._on_audio)
+        s.on("session.input_transcript.delta", self._on_caller_words)
+        s.on("session.output_transcript.delta", self._on_agent_words)
+        s.on("session.closed", self._on_closed)
+
+        status = "completed"
+        started_at: float | None = None
+        tasks: list[asyncio.Task] = []
+        try:
+            try:
+                await s.start(self.config())
+            except LiveError as e:
+                status = "error"
+                self.end(f"could not connect: {e}")
+                raise
+            started_at = time.monotonic()
+            self.store.add_usage(self.run_id, model=self.model, kind="session")
+            for line in self.carrier:
+                self.store.add_usage(self.run_id, model=line, kind="carrier")
+            # Greet first: it starts the session timeline, and a caller who hears silence
+            # after "hello" hangs up. The greeting itself is in the instructions.
+            await s.send(protocol.instructions_append(GREET_NOW))
+            tasks = [
+                asyncio.create_task(self._pump_caller()),
+                asyncio.create_task(self._cap()),
+                asyncio.create_task(self._watch_session()),
+            ]
+            await self._done.wait()
+            if self.ended_by and not self.ended_by.startswith("caller") and not s.lost:
+                # Let the agent's last words play out. The caller pump is still running,
+                # so Twilio's mark echoes arrive and this returns as soon as they do.
+                await self.line.wait_played(timeout=PLAYOUT_TIMEOUT)
+        except LiveError:
+            raise
+        except Exception as e:
+            status = "error"
+            self.end(f"platform error: {e}")
+            raise
+        finally:
+            for t in tasks:
+                t.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            closed = await s.close()
+            # Flush only now: transcript deltas for the last words arrive until close.
+            self.turns.flush()
+            await self.line.hang_up()
+            if started_at is not None:
+                seconds = ((closed or {}).get("usage") or {}).get("seconds")
+                if seconds is None:
+                    seconds = time.monotonic() - started_at
+                self.store.add_usage(
+                    self.run_id, model=self.model, kind="session_seconds", audio_seconds=seconds
+                )
+            if s.errors and not self._agent_spoke.is_set():
+                status = "error"
+            why = self.ended_by or "unknown"
+            if why.startswith("caller"):
+                self.store.add_turn(self.run_id, "system", f"Call ended: {why}.")
+            else:
+                # The business side closed the line; graders must never credit the agent.
+                self.store.add_turn(self.run_id, "system", f"{PLATFORM_HANGUP} {why}.")
+            self.store.end_run(self.run_id, status)
+            logger.info(f"run {self.run_id} ended: {why}")
+        return self.run_id
+
+    async def _watch_session(self) -> None:
+        """End the call if the Live connection drops without session.closed."""
+        await self.session.wait_closed()
+        if self.session.lost:
+            self.end("live connection lost")
+
+
+async def run_live_call(
+    agent: Agent,
+    ws: Any,
+    stream_sid: str,
+    store: Store,
+    channel: str,
+    caller: str | None = None,
+    carrier: list[str] | None = None,
+    session: LiveSession | None = None,
+    end_call=None,
+) -> str | None:
+    """Run one call on an accepted Twilio media-stream websocket. Returns the run id, also
+    when the call failed (the run then ends with status "error" and says why)."""
+    line = TwilioLine(ws, stream_sid, end_call)
+    call = LiveCall(agent, line, store, channel, caller, carrier, session)
+    try:
+        return await call.run()
+    except Exception as e:
+        logger.error(f"run {call.run_id or '?'} failed: {e}")
+        return call.run_id or None

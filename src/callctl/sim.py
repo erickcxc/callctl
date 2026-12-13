@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import hashlib
 import json
 import os
@@ -483,14 +484,48 @@ async def simulate(
                     else:
                         await asyncio.sleep(FRAME_MS / 1000)
 
+            # The caller's phone plays agent audio in real time, like Twilio does: a mark
+            # is echoed only once the audio before it has played, and `clear` drops what
+            # is queued (echoing its marks at once). An agent that sends audio faster than
+            # real time is heard at talking speed, not as fast as it arrives.
+            play_until = 0.0
+            pending_marks: list[tuple[str, asyncio.Task]] = []
+
+            async def echo_mark(name: str, at: float) -> None:
+                await asyncio.sleep(max(0.0, at - time.monotonic()))
+                with contextlib.suppress(websockets.ConnectionClosed):
+                    await ws.send(
+                        json.dumps(
+                            {"event": "mark", "streamSid": stream_sid, "mark": {"name": name}}
+                        )
+                    )
+
             async def receive_loop() -> None:
-                nonlocal last_agent_audio, agent_spoke, server_closed
+                nonlocal last_agent_audio, agent_spoke, server_closed, play_until
                 try:
                     async for raw in ws:
                         msg = json.loads(raw)
-                        if msg.get("event") == "media":
-                            last_agent_audio = time.monotonic()
+                        kind = msg.get("event")
+                        now_ = time.monotonic()
+                        if kind == "media":
+                            audio = base64.b64decode(msg.get("media", {}).get("payload", ""))
+                            play_until = max(now_, play_until) + len(audio) / PHONE_RATE
+                            last_agent_audio = play_until
                             agent_spoke = True
+                        elif kind == "mark":
+                            name = msg.get("mark", {}).get("name", "")
+                            task = asyncio.create_task(echo_mark(name, play_until))
+                            pending_marks[:] = [(n, t) for n, t in pending_marks if not t.done()]
+                            pending_marks.append((name, task))
+                        elif kind == "clear":
+                            play_until = last_agent_audio = now_
+                            waiting = [(n, t) for n, t in pending_marks if not t.done()]
+                            pending_marks.clear()
+                            for name, task in waiting:
+                                task.cancel()
+                                pending_marks.append(
+                                    (name, asyncio.create_task(echo_mark(name, now_)))
+                                )
                 except websockets.ConnectionClosed:
                     pass
                 # Only the server closing the line counts as the business closing it. The
@@ -558,6 +593,8 @@ async def simulate(
                 await ws.send(json.dumps({"event": "stop", "streamSid": stream_sid}))
                 await ws.close()
             await asyncio.wait([receiver], timeout=5)
+            for _name, mark_task in pending_marks:
+                mark_task.cancel()
     finally:
         try:
             await asyncio.wait_for(done.wait(), 15)
