@@ -12,6 +12,7 @@ import json
 import os
 import re
 import time
+import unicodedata
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -125,22 +126,48 @@ SPELL_NOTE = (
 )
 
 
+def _name_case(word: str) -> str:
+    """Case a name word. A word the caller or model already cased ('McDonald') is kept as
+    given; one case only ('MENDES', 'mendes') becomes 'Mendes'. A one-letter prefix before
+    an apostrophe takes its own capital: "O'BRIEN" -> "O'Brien", "d'angelo" -> "D'Angelo"."""
+    if not (word.isupper() or word.islower()):
+        return word
+    head, sep, rest = word.partition("'")
+    if sep and len(head) == 1 and rest:
+        return f"{head.upper()}'{_name_case(rest)}"
+    return "-".join(p[:1].upper() + p[1:].lower() for p in word.split("-"))
+
+
+def _name_chars(text: str, keep: str) -> str:
+    return "".join(c for c in text if c.isalpha() or c in keep)
+
+
 def join_spelled(value) -> str:
-    """'M-E-N-D-E-S' or 'M E N D E S' -> 'Mendes'. 'Van D-Y-K-E' -> 'Van Dyke'."""
+    """'M-E-N-D-E-S' or 'M E N D E S' -> 'Mendes'. 'Van D-Y-K-E' -> 'Van Dyke'.
+    "O-'-B-R-I-E-N" or "O'-B-R-I-E-N" -> "O'Brien". A word that arrives already joined
+    passes through with its hyphens and inner capitals ('Smith-Jones', 'McDonald')."""
+    text = unicodedata.normalize("NFC", str(value)).replace("\u2019", "'")
     words: list[str] = []
     run = ""  # consecutive single letters spoken with spaces belong to one word
-    for token in str(value).split():
-        letters = "".join(c for c in token if c.isalpha() or c == "'")
-        if len(letters) == 1 and "-" not in token:
-            run += letters
+    for token in text.split():
+        parts = token.split("-")
+        single = sum(len(_name_chars(p, "")) <= 1 for p in parts)
+        if single >= 2 and single >= len(parts) - 1:
+            # Spelled with dashes ('D-Y-K-E', "O'-B-R-I-E-N"): one letter per part, so the
+            # caller's own casing is not in it. Lowercase, then case it as a name.
+            word = _name_chars(token, "'").lower()
+        elif len(_name_chars(token, "")) == 1 or _name_chars(token, "'") == "'":
+            run += _name_chars(token, "'")  # spelled with spaces: one letter per token
             continue
+        else:
+            word = _name_chars(token, "'-").strip("-'")  # a whole word: keep its hyphens
         if run:
-            words.append(run)
+            words.append(run.lower())
             run = ""
-        words.append(letters)
+        words.append(word)
     if run:
-        words.append(run)
-    return " ".join(w[:1].upper() + w[1:].lower() for w in words if w)
+        words.append(run.lower())
+    return " ".join(_name_case(w) for w in words if w)
 
 
 def webhook_schema(tool: WebhookToolSpec, context: dict, record: Recorder) -> FunctionSchema:
