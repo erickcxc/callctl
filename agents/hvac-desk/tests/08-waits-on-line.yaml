@@ -19,6 +19,7 @@ expect_tools:
     args: {last_name: Okafor, job_type: repair, urgent: false}
     ok: true
 ended_by_agent: true
+closed_by_business: true
 checks:
   - key: said_goodbye
     question: Did the agent say goodbye before the call ended?

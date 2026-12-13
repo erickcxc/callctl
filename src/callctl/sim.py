@@ -92,7 +92,11 @@ class ScenarioSpec(BaseModel):
     caller: CallerSpec
     max_turns: int = Field(10, ge=1, le=30)
     expect_tools: list[ToolExpect] = Field(default_factory=list)
+    # True: the agent itself must hang up (a successful end_call). False: the caller must.
     ended_by_agent: bool | None = None
+    # True: the line must close from the business side, by the agent or the platform's own
+    # limits (silence, call cap). Use with a caller who never hangs up.
+    closed_by_business: bool | None = None
     checks: list[CheckSpec] = Field(default_factory=list)
     pass_probability: float = Field(0.7, gt=0.5, lt=1)
 
@@ -604,6 +608,17 @@ def _arg_ok(expected: Any, actual: Any) -> bool:
     return str(expected).lower() in str(actual).lower()
 
 
+def _ended_by(store: Store, run_id: str, calls: list[dict], server_closed: bool) -> str:
+    """Who ended the call: "agent" (a successful end_call), "platform" (the line closed
+    from the business side without one: the silence limit, the call cap, or an error), or
+    "caller". The platform's safety net is never credited to the agent."""
+    if any(c["name"] == "end_call" and c["ok"] for c in calls):
+        return "agent"
+    if server_closed or any(t["role"] == "system" for t in store.turns(run_id)):
+        return "platform"
+    return "caller"
+
+
 async def grade(
     sc: ScenarioSpec,
     store: Store,
@@ -649,13 +664,21 @@ async def grade(
                     "detail": last["result"],
                 }
             )
+    who = _ended_by(store, run_id, calls, agent_hung_up)
     if sc.ended_by_agent is not None:
-        agent_ended = any(c["name"] == "end_call" and c["ok"] for c in calls) or agent_hung_up
         results.append(
             {
                 "check": "agent ended the call" if sc.ended_by_agent else "caller ended the call",
-                "passed": agent_ended == sc.ended_by_agent,
-                "detail": agent_ended,
+                "passed": (who == "agent") if sc.ended_by_agent else (who == "caller"),
+                "detail": who,
+            }
+        )
+    if sc.closed_by_business is not None:
+        results.append(
+            {
+                "check": "line closed by the business",
+                "passed": (who != "caller") == sc.closed_by_business,
+                "detail": who,
             }
         )
 

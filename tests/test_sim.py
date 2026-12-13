@@ -124,3 +124,38 @@ def test_agent_reply_is_everything_since_the_caller_spoke(store) -> None:
         _agent_reply(store, run)
         == "Sure, I can help. Before we look at days, what's your full name?"
     )
+
+
+@pytest.mark.parametrize(
+    ("end_call", "platform", "server_closed", "who"),
+    [
+        (True, False, True, "agent"),  # the agent hung up itself
+        (False, True, True, "platform"),  # the silence limit closed the line
+        (False, False, True, "platform"),  # server closed with no end_call: cap or error
+        (False, False, False, "caller"),
+    ],
+)
+async def test_grading_says_who_really_ended_the_call(
+    store, end_call, platform, server_closed, who
+) -> None:
+    # A platform hang-up is the safety net working, not the agent doing its job. Counting
+    # it as "agent ended the call" would hide the defect the test exists to catch.
+    sc = ScenarioSpec.model_validate(
+        {
+            "name": "t",
+            "caller": {"persona": "p", "opener": "o", "hangs_up": False},
+            "ended_by_agent": True,
+            "closed_by_business": True,
+        }
+    )
+    run_id = store.start_run("a1", "sim")
+    if end_call:
+        store.add_tool_call(run_id, "end_call", {}, {}, True, 0)
+    if platform:
+        store.add_turn(run_id, "system", "Caller silent for 30 seconds; the platform hung up.")
+    store.end_run(run_id)
+    r = await grade(sc, store, run_id, server_closed, None, Meter())
+    by = {c["check"]: c for c in r["results"]}
+    assert by["agent ended the call"]["passed"] is (who == "agent")
+    assert by["agent ended the call"]["detail"] == who
+    assert by["line closed by the business"]["passed"] is (who != "caller")
