@@ -21,10 +21,12 @@ realtime:
 
 With `engine: direct`, callctl talks to OpenAI's Live API itself (`wss://api.openai.com/v1/live/sessions`, `audio/pcmu` at 8 kHz) instead of going through Pipecat. Twilio and the Live API both carry 8 kHz mu-law, so audio passes through unchanged. callctl keeps the parts the API leaves to the client:
 
-- **The greeting goes first**, read verbatim, so the caller never says "hello?" into silence.
+- **The greeting goes first.** The agent is told to open with the greeting as soon as the line connects, so the caller does not say "hello?" into silence. The model may still word it its own way; exact wording needs played audio, which comes with the closing line.
 - **Playback is tracked.** The API has no end-of-speech event, so every chunk of agent audio is followed by a Twilio mark; the mark comes back once the caller has heard it.
-- **Talking over the agent drops its queued audio.** There is no server event for it, so callctl tells Twilio to clear the queue when the caller is heard.
+- **Talking over the agent drops its queued audio.** There is no server event for it, so callctl tells Twilio to clear the queue when the caller's words come back from the model's transcript (a moment after they start talking, not instantly).
 - **Turns split only when the speaker changes.** The API sends transcript fragments with no turn boundaries; a caller spelling a name with pauses stays one turn.
-- **Every run records a fingerprint** of the session config (`store.run_config`) and the billable seconds the server reports, and every ending says who closed the line.
+- **Every run records a fingerprint** of the agent's model, prompt and settings (`store.run_config`), the same on every call of one version, plus the billable seconds the server reports.
+- **Every ending is recorded with its cause:** the caller hanging up, the call cap, the server closing the session, or the connection dropping. If anything fails, the session is closed, the run is marked `error` and the call is hung up (on phone calls also through Twilio's API, in case the media stream is half open).
+- **Simulated calls play agent audio at talking speed** and answer marks and `clear` the way Twilio does, so turn timing in `callctl test` matches a real phone.
 
 Not built yet on this path: tools, the code-owned closing line, and the silence and safety timers. Until they land, use the default engine for anything that books.

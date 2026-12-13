@@ -53,11 +53,20 @@ class LiveSession:
         key = os.environ.get(self.key_env)
         if not key:
             raise LiveError(f"{self.key_env} is not set")
+        from websockets.exceptions import InvalidStatus, WebSocketException
+
         try:
             self._ws = await connect(
-                self.url, additional_headers={"Authorization": f"Bearer {key}"}, max_size=None
+                self.url,
+                additional_headers={"Authorization": f"Bearer {key}"},
+                max_size=None,
+                open_timeout=timeout,
             )
-        except OSError as e:
+        except InvalidStatus as e:  # 401 bad key, 429 rate limit, 5xx
+            raise LiveError(
+                f"the Live API refused the connection: HTTP {e.response.status_code}"
+            ) from e
+        except (OSError, TimeoutError, WebSocketException) as e:
             raise LiveError(f"cannot reach the Live API: {e}") from e
         self._reader = asyncio.create_task(self._read())
         await self.send(protocol.session_start(config))
@@ -95,6 +104,11 @@ class LiveSession:
 
     async def wait_closed(self) -> None:
         await self._closed.wait()
+
+    @property
+    def lost(self) -> bool:
+        """The socket closed without session.closed: the server never finalized."""
+        return self._closed.is_set() and self.closed is None
 
     async def _shutdown(self) -> None:
         if self._ws is not None:

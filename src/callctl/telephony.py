@@ -129,3 +129,14 @@ async def transfer(call_sid: str, number: str) -> bool:
     except TelephonyError as e:
         logger.error(f"transfer failed: {e}")
         return False
+
+
+async def hang_up(call_sid: str) -> bool:
+    """End a live call from the business side. Closing the media stream normally ends a
+    <Connect><Stream> call; this makes sure a half-open stream cannot keep it running."""
+    try:
+        await _twilio_post(f"Calls/{call_sid}.json", {"Status": "completed"})
+        return True
+    except TelephonyError as e:
+        logger.warning(f"hang-up failed (the call may already be over): {e}")
+        return False

@@ -15,7 +15,10 @@ from websockets.asyncio.server import serve
 
 
 class FakeLive:
-    def __init__(self, *, start_error: dict | None = None, seconds: int = 42) -> None:
+    def __init__(
+        self, *, start_error: dict | None = None, seconds: int = 42, refuse: int | None = None
+    ) -> None:
+        self.refuse = refuse  # answer the HTTP upgrade with this status (401, 429, 500)
         self.received: list[dict[str, Any]] = []
         self.auth: str | None = None
         self.start_error = start_error
@@ -26,7 +29,12 @@ class FakeLive:
         self.url = ""
 
     async def __aenter__(self) -> FakeLive:
-        self._server = await serve(self._handle, "127.0.0.1", 0)
+        def check(conn: Any, request: Any) -> Any:
+            if self.refuse:
+                return conn.respond(self.refuse, "refused\n")
+            return None
+
+        self._server = await serve(self._handle, "127.0.0.1", 0, process_request=check)
         port = self._server.sockets[0].getsockname()[1]
         self.url = f"ws://127.0.0.1:{port}"
         return self

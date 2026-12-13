@@ -14,7 +14,7 @@ from fake_live import FakeLive, FakeTwilio
 from pydantic import ValidationError
 
 from callctl.live import protocol
-from callctl.live.bridge import LiveCall, TwilioLine
+from callctl.live.bridge import GREET_NOW, LiveCall, TwilioLine
 from callctl.live.session import LiveError, LiveSession
 from callctl.live.turns import TurnLog
 from callctl.spec import Agent, AgentSpec
@@ -169,8 +169,11 @@ async def test_call_greets_first_forwards_audio_and_records_a_caller_hang_up(tmp
 
         # The greeting is the first thing after session.start, read verbatim.
         assert fake.types()[:2] == ["session.start", "session.instructions.append"]
-        greet = fake.of("session.instructions.append")[0]["content"]
-        assert GREETING in greet and "exactly" in greet
+        assert fake.of("session.instructions.append")[0]["content"] == GREET_NOW
+        # The greeting itself is in the instructions, with no contradicting line.
+        instructions = fake.of("session.start")[0]["session"]["instructions"]
+        assert f'Open the call by saying exactly: "{GREETING}"' in instructions
+        assert "already greeted" not in instructions
 
         # Caller audio reaches the model byte for byte (mu-law in, mu-law out).
         ulaw = bytes(range(160))
@@ -219,7 +222,7 @@ async def test_call_greets_first_forwards_audio_and_records_a_caller_hang_up(tmp
         ("system", "Call ended: caller hung up."),
     ]
     assert store.run_status(run_id) == "completed"
-    assert store.run_config(run_id) == protocol.fingerprint(call.config())
+    assert store.run_config(run_id) == call.fingerprint()
     seconds = [u for u in store.usage(run_id) if u["kind"] == "session_seconds"]
     assert seconds[0]["audio_seconds"] == 12  # billed seconds reported by the server
     assert twilio.closed
@@ -326,3 +329,103 @@ async def test_phone_route_sends_direct_agents_to_the_live_bridge(tmp_path, stor
     assert call_sid == "CAlive"
     assert store.resolve(run_id).channel == "sim"
     assert store.turns(run_id)[-1]["text"] == "Call ended: caller hung up."
+
+
+async def test_dropped_live_connection_ends_the_call(tmp_path, store):
+    # OpenAI can drop the socket without session.closed. The caller must not sit in dead
+    # air until the cap, and the reason must not be "caller hung up".
+    async with FakeLive() as fake:
+        call, twilio, task = await start_call(tmp_path, store, fake)
+        await fake.drop()
+        run_id = await asyncio.wait_for(task, 3)
+    last = store.turns(run_id)[-1]["text"]
+    assert last.startswith(PLATFORM_HANGUP) and "live connection lost" in last
+    assert twilio.closed
+
+
+@pytest.mark.parametrize("status", [401, 429, 500])
+async def test_refused_connection_is_an_error_run_and_hangs_up(tmp_path, store, status):
+    async with FakeLive(refuse=status) as fake:
+        twilio = FakeTwilio()
+        call = LiveCall(
+            live_agent(tmp_path),
+            TwilioLine(twilio, "MZ"),
+            store,
+            channel="sim",
+            session=LiveSession(url=fake.url),
+        )
+        with pytest.raises(LiveError, match=str(status)):
+            await call.run()
+    assert store.run_status(call.run_id) == "error"
+    assert f"HTTP {status}" in store.turns(call.run_id)[-1]["text"]
+    assert twilio.closed
+    # Nothing billed for a session that never started.
+    assert not [u for u in store.usage(call.run_id) if u["model"] == "gpt-live-1"]
+
+
+async def test_ending_waits_for_the_last_words_then_records_them(tmp_path, store):
+    # The cap fires while the agent is mid-goodbye: the line stays up until Twilio says
+    # the audio played (not a fixed wait), and words that arrive late are still saved.
+    async with FakeLive() as fake:
+        call, twilio, task = await start_call(tmp_path, store, fake)
+        await fake.emit({"type": "session.output_audio.delta", "delta": "AAAA"})
+        await fake.emit(
+            {
+                "type": "session.output_transcript.delta",
+                "delta": "Thanks for",
+                "start_ms": 0,
+                "end_ms": 500,
+            }
+        )
+        await asyncio.sleep(0.05)
+        call.end("call cap reached")
+        await asyncio.sleep(0.1)
+        assert not task.done()  # holding for playback
+        await fake.emit(
+            {
+                "type": "session.output_transcript.delta",
+                "delta": " calling.",
+                "start_ms": 500,
+                "end_ms": 900,
+            }
+        )
+        twilio.push({"event": "mark", "mark": {"name": "a1"}})
+        t0 = asyncio.get_running_loop().time()
+        run_id = await asyncio.wait_for(task, 5)
+        assert asyncio.get_running_loop().time() - t0 < 1  # ended on the mark, not a timer
+    agent_turns = [t["text"] for t in store.turns(run_id) if t["role"] == "agent"]
+    assert agent_turns == ["Thanks for calling."]
+
+
+async def test_fingerprint_is_the_same_on_every_call_of_one_version(tmp_path, store):
+    # The instructions carry the clock and the caller's number; the fingerprint must not.
+    runs = []
+    for caller in ("+13135550100", "+13135550111"):
+        async with FakeLive() as fake:
+            call, twilio, task = await start_call(tmp_path, store, fake)
+            call.caller = caller
+            twilio.push({"event": "stop"})
+            runs.append(await asyncio.wait_for(task, 5))
+    assert store.run_config(runs[0]) == store.run_config(runs[1])
+    other = live_agent(tmp_path)
+    other.prompt_text = "You answer the phone politely."
+    changed = LiveCall(other, TwilioLine(FakeTwilio(), "MZ"), store, channel="sim").fingerprint()
+    assert changed != store.run_config(runs[0])
+
+
+async def test_a_platform_failure_mid_call_still_closes_everything(tmp_path, store, monkeypatch):
+    # Any exception in the call loop: the paid session is closed, the run says error, and
+    # the caller is not left on the line.
+    async with FakeLive() as fake:
+        call, twilio, task = await start_call(tmp_path, store, fake)
+
+        async def boom(**_kw):
+            raise RuntimeError("disk full")
+
+        monkeypatch.setattr(call.line, "wait_played", boom)
+        call.end("call cap reached")  # the end path calls wait_played
+        with pytest.raises(RuntimeError):
+            await asyncio.wait_for(task, 5)
+        assert fake.of("session.close")
+    assert store.run_status(call.run_id) == "error"
+    assert twilio.closed
