@@ -34,4 +34,21 @@ With `engine: direct`, callctl talks to OpenAI's Live API itself (`wss://api.ope
 - **Transfer.** Once a transfer has started, callctl closes its stream but does not end the call at the carrier, even if Twilio ends the stream before the transfer request returns, so the person being dialed stays connected. A transfer Twilio refused ends the call normally.
 - **Cost.** Backend tokens are priced from the usage each backend turn reports.
 
-Not built yet on this path: the code-owned closing line (until it lands, `end_call` waits for queued audio to play but nothing guarantees a goodbye was said first) and the silence and safety timers. Until they land, use the default engine for anything that books.
+- **The platform owns the hang-up (`end_call.closing`).** A voice model told to hang up with a tool often says goodbye and leaves the line open. With `closing` set, code decides when the call is over, and only on settled facts: an agent turn is judged once the agent stops talking, and anything the caller says cancels what that turn started.
+  - **Outcome recorded:** once nobody has talked for 4 seconds and no agent audio is queued, callctl says the `outcome` line and ends the call when it has played. A caller still asking holds the closing back; queued agent audio holds it back for up to 10 seconds more. However long the conversation runs, the line is never cued over it. If the agent finishes a turn on a goodbye, that goodbye is the closing. Without an `outcome` line, only the agent's goodbye ends the call.
+  - **Exact words from a clip:** a line plays from a clip when one is set (`outcome_audio`, `fallback_audio`: WAV or raw PCM16 as `.pcm`/`.raw`, mono, 24 kHz, up to 30 s, inside the agent's folder, checked when the agent loads), through the Live API's application-controlled playback. A clip the API does not accept within 2 seconds falls back to a cue.
+  - **Cued lines are checked:** without a clip the agent is cued to read the line, and cued once more through commentary if it says nothing or says something else. The trace says `closing spoken` only when the agent's words match the line. A line that never starts is given up after 8 seconds; one that started gets 10.
+  - **Wrap-up:** when the agent finishes a turn on a goodbye or a "one moment" and nothing is recorded, the backend is nudged to look again, at most twice per call, and never while a backend response or tool call is under way. A goodbye that still stands 10 seconds later, with nothing recorded and no tool running, ends the call on the `fallback` line, and a caller answering that line does not stop it. The wrap-up waits up to 50 seconds for a tool still running. A "one moment" never ends a call.
+  - **Reasons:** each ending is recorded as a platform hang-up with what happened: `closing spoken`, `closing cued, not read`, `closing never started`, `closing interrupted by the caller`, `closing clip sent, playback unconfirmed`, `agent said goodbye`, `wrap-up: nothing recorded`, or `wrap-up: recorded during the fallback`. The agent is credited with ending a call only when it called `end_call` itself.
+  - **Patterns:** `goodbye` and `hold` recognise those lines in a finished turn; a turn ending in a question never counts. The defaults cover common English phrasing. Patterns that match empty text or a plain sentence are rejected. Goodbyes and questions are read from the transcript's punctuation.
+
+```yaml
+outcome: {tool: book_visit, name: booked visit}
+end_call:
+  closing:
+    outcome: You're all set. Thanks for calling, goodbye.
+    fallback: Thanks for calling. Goodbye.
+    outcome_audio: audio/booked.wav   # optional: exact words
+```
+
+Not built yet on this path: the silence and safety timers. Until they land, use the default engine for anything that books.
