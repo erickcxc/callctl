@@ -263,6 +263,13 @@ def test_join_spelled() -> None:
     [
         ("O-'-B-R-I-E-N", "O'Brien"),  # was saved as "O'brien"
         ("o ' b r i e n", "O'Brien"),
+        ("O'-B-R-I-E-N", "O'Brien"),  # apostrophe attached to its letter
+        ("O'B-R-I-E-N", "O'Brien"),
+        ("O\u2019Brien", "O'Brien"),  # typographic apostrophe
+        ('"M-E-N-D-E-S"', "Mendes"),  # wrapped in punctuation
+        ("M-E-N-D-E-S;", "Mendes"),
+        ("Mc-D-O-N-A-L-D", "Mcdonald"),  # spelled: no casing to keep, as before
+        ("J-O-S-E\u0301", "Jos\u00e9"),  # decomposed accent keeps the letter
         ("D-'-A-N-G-E-L-O", "D'Angelo"),
         ("McDonald", "McDonald"),  # already cased by the model: was "Mcdonald"
         ("Smith-Jones", "Smith-Jones"),  # double-barreled: was "Smithjones"
