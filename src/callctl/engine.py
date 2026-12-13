@@ -19,6 +19,7 @@ from pipecat.processors.aggregators.llm_response_universal import (
     LLMUserAggregatorParams,
 )
 from pipecat.transports.base_transport import BaseTransport
+from pipecat.turns.user_turn_strategies import ExternalUserTurnStrategies
 
 from callctl import providers
 from callctl.cost import UsageObserver
@@ -146,13 +147,6 @@ class SilenceWatch:
         self._cancel_backstop()
 
 
-def user_params(agent: Agent) -> LLMUserAggregatorParams:
-    """Turn settings for the caller side, including the quiet-caller timer."""
-    return LLMUserAggregatorParams(
-        vad_analyzer=SileroVADAnalyzer(), user_idle_timeout=agent.silence_timeout or 0
-    )
-
-
 def watch_silence(user_agg, silence: SilenceWatch) -> None:
     """Feed the aggregator's turn events to the silence watch. Only real caller words
     reset it; a turn that starts on noise and produces no transcript does not."""
@@ -169,6 +163,19 @@ def watch_silence(user_agg, silence: SilenceWatch) -> None:
     async def _on_words(_agg, message):
         if message.content and message.content != CONNECTED:
             silence.on_caller()
+
+
+def user_params(agent: Agent) -> LLMUserAggregatorParams:
+    """How the caller's turns are found. A model that detects turns itself (OpenAI Live)
+    decides them alone and handles being talked over; everything else uses local voice
+    detection."""
+    idle = agent.silence_timeout or 0
+    if agent.spec.mode == "realtime" and providers.REGISTRY[agent.spec.realtime.provider].own_turns:
+        return LLMUserAggregatorParams(
+            user_turn_strategies=ExternalUserTurnStrategies(enable_interruptions=False),
+            user_idle_timeout=idle,
+        )
+    return LLMUserAggregatorParams(vad_analyzer=SileroVADAnalyzer(), user_idle_timeout=idle)
 
 
 class EngineError(Exception):
@@ -244,12 +251,9 @@ async def run_session(
         # Cascaded: the greeting is spoken by TTS directly and recorded as the first turn.
         messages = [{"role": "assistant", "content": agent.spec.greeting}]
     context = LLMContext(messages, tools=tools) if tools else LLMContext(messages)
-    # Realtime: local VAD only adds approximate turn frames so latency can be measured,
-    # the model still decides turns server-side. Cascaded: VAD drives the turns.
-    user_agg, assistant_agg = LLMContextAggregatorPair(
-        context,
-        user_params=user_params(agent),
-    )
+    # See user_params: OpenAI Live decides turns alone; other realtime models get local VAD
+    # turn frames so latency can be measured; cascaded agents take their turns from VAD.
+    user_agg, assistant_agg = LLMContextAggregatorPair(context, user_params=user_params(agent))
 
     if realtime:
         stages = [transport.input(), user_agg, *services, transport.output(), assistant_agg]

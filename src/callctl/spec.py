@@ -53,11 +53,19 @@ class RealtimeSpec(BaseModel):
     model: str | None = None
     voice: str | None = None
     language: str | None = None
+    # openai-live only: the text model that runs tool calls for the live model.
+    backend_model: str | None = None
 
     @field_validator("provider")
     @classmethod
     def _p(cls, v: str) -> str:
         return _check_provider(v, "realtime")
+
+    @model_validator(mode="after")
+    def _backend_only_for_openai_live(self) -> RealtimeSpec:
+        if self.backend_model and self.provider != "openai-live":
+            raise ValueError("backend_model is only for provider openai-live")
+        return self
 
 
 class SttSpec(BaseModel):

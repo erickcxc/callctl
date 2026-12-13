@@ -30,6 +30,9 @@ class Provider:
     # Whether a message added to the context mid-call reaches the model. Pipecat's OpenAI
     # Live service sends only the context it starts with, so later notes never arrive.
     midcall_notes: bool = True
+    # Whether the model detects the caller's turns itself. Local voice detection on top of
+    # it splits one sentence into two turns.
+    own_turns: bool = False
 
     def key(self) -> str:
         value = os.environ.get(self.env)
@@ -72,8 +75,14 @@ def _gemini_live(o: dict[str, Any], system: str):
     return GeminiLiveLLMService(api_key=p.key(), settings=s)
 
 
+# The live model talks; tool calls go to this text model, which OpenAI hosts. Without a
+# backend Pipecat declines every delegation, so tools never run.
+OPENAI_LIVE_BACKEND = "gpt-5.4-mini"
+
+
 def _openai_live(o: dict[str, Any], system: str):
     from pipecat.services.openai.live.llm import OpenAILiveLLMService
+    from pipecat.services.openai.responses.llm import OpenAIResponsesLLMSettings
 
     p = REGISTRY["openai-live"]
     s = OpenAILiveLLMService.Settings(system_instruction=system)
@@ -81,7 +90,14 @@ def _openai_live(o: dict[str, Any], system: str):
         s.model = o["model"]
     if _opt(o, "voice"):
         s.voice = o["voice"]
-    return OpenAILiveLLMService(api_key=p.key(), settings=s)
+    backend = OpenAIResponsesLLMSettings(
+        model=_opt(o, "backend_model") or OPENAI_LIVE_BACKEND, system_instruction=system
+    )
+    return OpenAILiveLLMService(
+        api_key=p.key(),
+        settings=s,
+        delegation=OpenAILiveLLMService.ResponsesDelegation(settings=backend),
+    )
 
 
 def _deepgram(o: dict[str, Any], _system: str):
@@ -178,6 +194,7 @@ _ALL = [
         _openai_live,
         "OpenAI Live (gpt-live-1), speech to speech",
         midcall_notes=False,
+        own_turns=True,
     ),
     Provider("deepgram", "stt", "DEEPGRAM_API_KEY", "deepgram", "deepgram", _deepgram),
     Provider("openai-stt", "stt", "OPENAI_API_KEY", "openai", None, _openai_stt),
