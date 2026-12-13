@@ -53,11 +53,20 @@ class RealtimeSpec(BaseModel):
     model: str | None = None
     voice: str | None = None
     language: str | None = None
+    # "direct": callctl speaks the provider's API itself instead of going through Pipecat.
+    # Only OpenAI Live, on phone and simulated calls. Off by default while it is proven.
+    engine: Literal["pipecat", "direct"] = "pipecat"
 
     @field_validator("provider")
     @classmethod
     def _p(cls, v: str) -> str:
         return _check_provider(v, "realtime")
+
+    @model_validator(mode="after")
+    def _direct_only_where_built(self) -> RealtimeSpec:
+        if self.engine == "direct" and self.provider != "openai-live":
+            raise ValueError("engine: direct is only built for provider openai-live")
+        return self
 
 
 class SttSpec(BaseModel):

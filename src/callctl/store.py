@@ -95,6 +95,8 @@ MIGRATIONS: list[str] = [
     "alter table runs add column flags text",  # 1: feature flags in force on the call
     # 2: until when a contact's call may still be live, so only a dead claim is reclaimed
     "alter table campaign_contacts add column lease_until text",
+    # 3: fingerprint of the model session config, so results compare by prompt version
+    "alter table runs add column config text",
 ]
 
 
@@ -181,6 +183,15 @@ class Store:
         """The feature flags that were in force on a call ({} if none were declared)."""
         row = self._db.execute("select flags from runs where id = ?", (run_id,)).fetchone()
         return json.loads(row[0]) if row and row[0] else {}
+
+    def set_run_config(self, run_id: str, fingerprint: str) -> None:
+        with self._db:
+            self._db.execute("update runs set config = ? where id = ?", (fingerprint, run_id))
+
+    def run_config(self, run_id: str) -> str | None:
+        """Fingerprint of the session config the call ran with (None if not recorded)."""
+        row = self._db.execute("select config from runs where id = ?", (run_id,)).fetchone()
+        return row[0] if row else None
 
     def run_status(self, run_id: str) -> str | None:
         """How a call ended ("completed", "error", ...), or None while it is still open."""
