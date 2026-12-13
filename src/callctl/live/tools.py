@@ -194,6 +194,7 @@ class LiveTools:
             (channel, key), (last_channel, last_key)
         ):
             self._last_failure = (-1e9, "", ("", ""))  # matched; the next one is new
+            logger.info(f"run {self.run_id}: same failure reported on {channel}: {error}")
             return
         if self._retries > 0:
             self._retries -= 1
