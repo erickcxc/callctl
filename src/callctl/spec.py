@@ -18,7 +18,7 @@ from pydantic import (
     model_validator,
 )
 
-from callctl.providers import Kind, names
+from callctl.providers import REGISTRY, Kind, names
 
 AGENTS_DIR = "agents"
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
@@ -111,12 +111,6 @@ class EndCallSpec(BaseModel):
 
     max_duration_secs: int = Field(600, ge=30, le=3600)
     tool: bool = True  # let the agent hang up with the built-in end_call tool
-
-    @property
-    def wrap_up_at(self) -> int | None:
-        """Seconds into the call when the agent is told one minute is left. None for calls
-        capped at two minutes or less: there a warning would arrive before the call starts."""
-        return self.max_duration_secs - 60 if self.max_duration_secs > 120 else None
 
 
 def spoken_duration(secs: int) -> str:
@@ -461,12 +455,24 @@ class Agent(BaseModel):
             text += f" Call transfer_call when {self.spec.transfer.when}."
         return text
 
+    @property
+    def wrap_up_at(self) -> int | None:
+        """Seconds into the call when the agent is told one minute is left. None when the
+        cap is two minutes or less (the warning would come in the first minute) or when the
+        realtime provider can't take a note mid-call."""
+        cap = self.spec.end_call.max_duration_secs
+        if cap <= 120:
+            return None
+        if self.spec.mode == "realtime" and not REGISTRY[self.spec.realtime.provider].midcall_notes:
+            return None
+        return cap - 60
+
     def _limit_line(self) -> str:
         # Models have no clock during a call either. Without this, the cap cuts a call off
         # mid-sentence with no goodbye and no read-back of what was saved.
-        end = self.spec.end_call
-        text = f"This call ends automatically after {spoken_duration(end.max_duration_secs)}."
-        if end.wrap_up_at is not None:
+        cap = self.spec.end_call.max_duration_secs
+        text = f"This call ends automatically after {spoken_duration(cap)}."
+        if self.wrap_up_at is not None:
             text += " You will get a note when one minute is left; then wrap up."
         return text + " "
 

@@ -39,16 +39,16 @@ async def call_timer(worker, agent: Agent, run_id: str, sleep=asyncio.sleep) -> 
     """End the call at the agent's cap, warning it one minute before. The note joins the
     context without making the agent speak, so it never talks over the caller; the agent
     reads it on its next reply."""
-    end = agent.spec.end_call
+    cap, warn_at = agent.spec.end_call.max_duration_secs, agent.wrap_up_at
     elapsed = 0
-    if end.wrap_up_at is not None:
-        await sleep(end.wrap_up_at)
-        elapsed = end.wrap_up_at
+    if warn_at is not None:
+        await sleep(warn_at)
+        elapsed = warn_at
         logger.info(f"run {run_id}: one minute left, telling the agent")
         await worker.queue_frame(
             LLMMessagesAppendFrame([{"role": "user", "content": WRAP_UP}], run_llm=False)
         )
-    await sleep(end.max_duration_secs - elapsed)
+    await sleep(cap - elapsed)
     logger.info(f"run {run_id}: max duration reached, ending")
     await worker.queue_frame(EndFrame())
 
@@ -166,7 +166,7 @@ async def run_session(
 
     @user_agg.event_handler("on_user_turn_message_added")
     async def _on_user(_agg, message):
-        if message.content and message.content not in (CONNECTED, WRAP_UP):
+        if message.content and message.content != CONNECTED:
             at = caller_started[0] if caller_started else None
             store.add_turn(run_id, "caller", message.content, at=at)
         caller_started.clear()

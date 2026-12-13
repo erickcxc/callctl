@@ -158,3 +158,30 @@ async def test_timer_without_warning_just_ends(tmp_path):
     await call_timer(worker, agent(tmp_path, end_call={"max_duration_secs": 90}), "r1", sleep)
     assert slept == [90]
     assert [type(f) for f in worker.frames] == [EndFrame]
+
+
+async def test_openai_live_is_not_promised_a_note_it_cannot_get(tmp_path):
+    # Pipecat's OpenAI Live service sends only the starting context, so a mid-call note
+    # would never arrive. The agent is told the cap, not promised a warning.
+    from pipecat.frames.frames import EndFrame
+
+    from callctl.engine import call_timer
+
+    a = agent(tmp_path, mode="realtime", realtime={"provider": "openai-live"})
+    text = a.system_instruction(now=FRIDAY_NIGHT_UTC)
+    assert "ends automatically after 10 minutes." in text
+    assert "one minute is left" not in text
+    slept: list[float] = []
+
+    async def sleep(secs):
+        slept.append(secs)
+
+    worker = FakeWorker()
+    await call_timer(worker, a, "r1", sleep)
+    assert slept == [600]
+    assert [type(f) for f in worker.frames] == [EndFrame]
+
+
+def test_gemini_live_gets_the_note(tmp_path):
+    a = agent(tmp_path, mode="realtime", realtime={"provider": "gemini-live"})
+    assert a.wrap_up_at == 540
