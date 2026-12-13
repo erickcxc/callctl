@@ -79,3 +79,48 @@ async def test_grade_hard_checks(store, monkeypatch) -> None:
     assert by["book_estimate called"] and by["agent ended the call"] and by["valve_first"]
     assert by["quoted_price"] is False  # 0.9 yes on an expect-no check fails
     assert r["passed"] is False
+
+
+def test_callers_hang_up_unless_told_to_wait() -> None:
+    from callctl.sim import CallerSpec, _quiet_wait, load_scenarios
+
+    assert CallerSpec(persona="p", opener="o").hangs_up is True
+    agent = load_agent("hvac-desk", root=ROOT)
+    waits = [s for s in load_scenarios(agent) if not s.caller.hangs_up]
+    assert [s.name for s in waits] == ["waits-on-line"]
+    assert waits[0].ended_by_agent is True
+    # The silent caller outlasts both quiet spells, so a pass means the line really closed.
+    assert _quiet_wait(agent) > agent.spec.end_call.silence_secs * 2
+
+
+def test_caller_history_always_ends_on_the_agent() -> None:
+    # Gemini rejects a request that ends on the caller's own turn (400). That happens when
+    # the agent says nothing new, or when one side's speech is split into pieces.
+    from callctl.sim import _caller_contents
+
+    roles = lambda c: [m["role"] for m in c]  # noqa: E731
+    split = [
+        ("agent", "Hi,"),
+        ("agent", "how can I help?"),
+        ("caller", "My AC"),
+        ("caller", "is warm"),
+    ]
+    contents = _caller_contents(split)
+    assert roles(contents) == ["user", "model", "user"]
+    assert contents[0]["parts"][0]["text"] == "Hi, how can I help?"
+    assert contents[1]["parts"][0]["text"] == "My AC is warm"
+    assert roles(_caller_contents([])) == ["user"]
+
+
+def test_agent_reply_is_everything_since_the_caller_spoke(store) -> None:
+    from callctl.sim import _agent_reply
+
+    run = store.start_run("a1", "sim")
+    store.add_turn(run, "agent", "Thanks for calling.")
+    store.add_turn(run, "caller", "Hi, my AC is warm.")
+    store.add_turn(run, "agent", "Sure, I can help. Before we look at days,")
+    store.add_turn(run, "agent", "what's your full name?")
+    assert (
+        _agent_reply(store, run)
+        == "Sure, I can help. Before we look at days, what's your full name?"
+    )

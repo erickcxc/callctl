@@ -53,6 +53,50 @@ async def call_timer(worker, agent: Agent, run_id: str, sleep=asyncio.sleep) -> 
     await worker.queue_frame(EndFrame())
 
 
+QUIET = (
+    "(The caller has said nothing for {secs} seconds. If the conversation is finished, say"
+    " a short goodbye and call end_call. Otherwise ask once, briefly, if they are still there.)"
+)
+
+
+class SilenceWatch:
+    """Hang up on a caller who has gone quiet (#4).
+
+    Pipecat's idle timer fires once the agent has finished speaking and the caller has
+    said nothing for agent.silence_timeout seconds. The first quiet spell gives the agent a
+    note so it can close the call itself (a goodbye it forgot, or a check that the caller
+    is still there). A second one, with no caller speech between, ends the call. Providers
+    that can't take a note mid-call get no check: their timeout is already doubled, and
+    the first quiet spell ends the call. The line never stays open on a model's word.
+    """
+
+    def __init__(self, worker, agent: Agent, store: Store, run_id: str) -> None:
+        self.worker, self.agent, self.store, self.run_id = worker, agent, store, run_id
+        self.checked = False
+
+    def on_caller(self) -> None:
+        self.checked = False
+
+    async def on_idle(self) -> str:
+        secs = self.agent.spec.end_call.silence_secs
+        if self.agent.silence_checks and not self.checked:
+            self.checked = True
+            logger.info(f"run {self.run_id}: caller quiet for {secs}s, asking the agent")
+            await self.worker.queue_frame(
+                LLMMessagesAppendFrame(
+                    [{"role": "user", "content": QUIET.format(secs=secs)}], run_llm=True
+                )
+            )
+            return "checked"
+        quiet = secs * 2
+        logger.info(f"run {self.run_id}: caller quiet for {quiet}s, ending")
+        self.store.add_turn(
+            self.run_id, "system", f"Caller silent for {quiet} seconds; the platform hung up."
+        )
+        await self.worker.queue_frame(EndFrame())
+        return "ended"
+
+
 class EngineError(Exception):
     """The engine cannot start a session (missing key, unsupported provider)."""
 
@@ -129,7 +173,10 @@ async def run_session(
     # Realtime: local VAD only adds approximate turn frames so latency can be measured,
     # the model still decides turns server-side. Cascaded: VAD drives the turns.
     user_agg, assistant_agg = LLMContextAggregatorPair(
-        context, user_params=LLMUserAggregatorParams(vad_analyzer=SileroVADAnalyzer())
+        context,
+        user_params=LLMUserAggregatorParams(
+            vad_analyzer=SileroVADAnalyzer(), user_idle_timeout=agent.silence_timeout or 0
+        ),
     )
 
     if realtime:
@@ -146,6 +193,12 @@ async def run_session(
         observers=[latency, UsageObserver(store, run_id)],
     )
 
+    silence = SilenceWatch(worker, agent, store, run_id)
+
+    @user_agg.event_handler("on_user_turn_idle")
+    async def _on_idle(_agg):
+        await silence.on_idle()
+
     @latency.event_handler("on_latency_measured")
     async def _on_latency(_obs, seconds: float):
         store.add_latency(run_id, "turn", seconds)
@@ -161,6 +214,7 @@ async def run_session(
 
     @user_agg.event_handler("on_user_turn_started")
     async def _on_user_started(_agg, *_args):
+        silence.on_caller()
         if not caller_started:
             caller_started.append(now())
 

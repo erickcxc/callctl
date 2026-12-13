@@ -111,6 +111,16 @@ class EndCallSpec(BaseModel):
 
     max_duration_secs: int = Field(600, ge=30, le=3600)
     tool: bool = True  # let the agent hang up with the built-in end_call tool
+    # Seconds the caller can stay quiet after the agent finishes speaking before the
+    # platform steps in. 0 turns it off. See Agent.silence_timeout.
+    silence_secs: int = Field(15, le=120)
+
+    @field_validator("silence_secs")
+    @classmethod
+    def _silence_off_or_sane(cls, v: int) -> int:
+        if v != 0 and v < 5:
+            raise ValueError("silence_secs is 0 (off) or 5 to 120")
+        return v
 
 
 def spoken_duration(secs: int) -> str:
@@ -463,9 +473,32 @@ class Agent(BaseModel):
         cap = self.spec.end_call.max_duration_secs
         if cap <= 120:
             return None
-        if self.spec.mode == "realtime" and not REGISTRY[self.spec.realtime.provider].midcall_notes:
+        if not self._takes_notes:
             return None
         return cap - 60
+
+    @property
+    def _takes_notes(self) -> bool:
+        # Pipecat's OpenAI Live service sends only the starting context, so a note added
+        # mid-call never reaches the model.
+        if self.spec.mode == "realtime":
+            return REGISTRY[self.spec.realtime.provider].midcall_notes
+        return True
+
+    @property
+    def silence_checks(self) -> bool:
+        """Whether the agent gets one check-in note before a quiet caller is hung up on."""
+        return self._takes_notes
+
+    @property
+    def silence_timeout(self) -> int | None:
+        """Seconds of caller silence that trigger the platform: a check-in note for agents
+        that take notes (a second quiet spell hangs up), or a hang-up after twice the limit
+        for those that can't. None when turned off."""
+        secs = self.spec.end_call.silence_secs
+        if not secs:
+            return None
+        return secs if self.silence_checks else secs * 2
 
     def _limit_line(self) -> str:
         # Models have no clock during a call either. Without this, the cap cuts a call off
@@ -474,6 +507,16 @@ class Agent(BaseModel):
         text = f"This call ends automatically after {spoken_duration(cap)}."
         if self.wrap_up_at is not None:
             text += " You will get a note when one minute is left; then wrap up."
+        quiet = self.silence_timeout
+        if quiet is not None and self.silence_checks:
+            text += (
+                f" If the caller stays quiet for {quiet} seconds after you speak, you will get"
+                " a note; if they stay quiet after that, the line closes."
+            )
+        elif quiet is not None:
+            text += (
+                f" The line closes if the caller stays quiet for {quiet} seconds after you speak."
+            )
         return text + " "
 
     def providers(self) -> list[tuple[Kind, str]]:

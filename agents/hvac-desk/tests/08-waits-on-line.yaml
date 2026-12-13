@@ -1,0 +1,24 @@
+name: waits-on-line
+description: Routine booking. The caller never hangs up; they wait for the business to end the call (#4).
+caller:
+  persona: A polite, unhurried homeowner. The air conditioner runs but blows warm air.
+  opener: Hi, my AC is running but it's only blowing warm air. Can I get someone out this week?
+  facts:
+    name: Dana Okafor
+    address: 415 Seward Avenue, Detroit
+    problem: air conditioner runs but blows warm air
+    timing: any day this week, any window
+  behavior:
+    - Answer each question briefly.
+    - Accept the first window offered.
+    - After the agent confirms the booking, say thanks and then wait for them to hang up.
+  hangs_up: false
+max_turns: 12
+expect_tools:
+  - name: book_appointment
+    args: {last_name: Okafor, job_type: repair, urgent: false}
+    ok: true
+ended_by_agent: true
+checks:
+  - key: said_goodbye
+    question: Did the agent say goodbye before the call ended?
