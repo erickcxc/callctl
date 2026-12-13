@@ -226,7 +226,10 @@ async def test_retry_budget_resets_after_a_success_and_double_reports_count_once
     tmp_path, store, stub
 ):
     url, _ = stub
-    failed = {"type": "response.event", "event": {"type": "response.failed", "response": {}}}
+    failed = {
+        "type": "response.event",
+        "event": {"type": "response.failed", "response": {"error": {"code": "server_error"}}},
+    }
     error = {"type": "error", "error": {"code": "server_error", "message": "x"}}
     ok = {"type": "response.event", "event": {"type": "response.completed", "response": {}}}
     async with FakeLive() as fake:
@@ -256,6 +259,43 @@ async def test_a_retry_that_fails_fast_still_ends_the_call(tmp_path, store, stub
     assert "backend error" in store.turns(run_id)[-1]["text"]
 
 
+async def test_a_retry_failing_on_the_other_channel_is_a_new_failure(tmp_path, store, stub):
+    url, _ = stub
+    error = {"type": "error", "error": {"code": "server_error", "message": "x"}}
+    retry_failed = {
+        "type": "response.event",
+        "event": {"type": "response.failed", "response": {"id": "resp_2", "error": None}},
+    }
+    async with FakeLive() as fake:
+        call, twilio, task = await start(tmp_path, store, fake, url)
+        await fake.emit(error)
+        await until(lambda: fake.of("response.create"))
+        await fake.emit(retry_failed)  # no matching detail: the retry failed too
+        run_id = await asyncio.wait_for(task, 5)
+    assert "backend error" in store.turns(run_id)[-1]["text"]
+
+
+async def test_one_failure_reported_on_both_channels_counts_once(tmp_path, store, stub):
+    url, _ = stub
+    error = {"type": "error", "error": {"code": "server_error", "message": "x"}}
+    failed = {
+        "type": "response.event",
+        "event": {
+            "type": "response.failed",
+            "response": {"id": "resp_1", "error": {"code": "server_error"}},
+        },
+    }
+    async with FakeLive() as fake:
+        call, twilio, task = await start(tmp_path, store, fake, url)
+        await fake.emit(failed)
+        await fake.emit(error)  # same code, other channel: the same failure
+        await until(lambda: fake.of("response.create"))
+        await asyncio.sleep(0.1)
+        assert not task.done() and len(fake.of("response.create")) == 1
+        twilio.push({"event": "stop"})
+        await asyncio.wait_for(task, 5)
+
+
 async def test_a_call_arriving_while_the_call_ends_is_refused(tmp_path, store, stub, monkeypatch):
     from types import SimpleNamespace
 
@@ -279,7 +319,7 @@ async def test_a_call_arriving_while_the_call_ends_is_refused(tmp_path, store, s
         await asyncio.sleep(0.05)
         twilio.push({"event": "stop"})  # caller gone; drain waits on "slow"
         await asyncio.sleep(0.1)
-        await fake.emit(fn_call("b", "book", {}))  # arrives during the drain
+        await fake.emit(fn_call("b", "book", {"day": "Friday"}))  # arrives during the drain
         await asyncio.sleep(0.1)
         release.set()
         run_id = await asyncio.wait_for(task, 5)
@@ -287,6 +327,7 @@ async def test_a_call_arriving_while_the_call_ends_is_refused(tmp_path, store, s
     assert ran == []  # never acted for a caller who is gone
     rec = {c["name"]: c for c in store.tool_calls(run_id)}
     assert rec["book"]["ok"] == 0 and "ending" in json.dumps(rec["book"]["result"])
+    assert rec["book"]["arguments"] == {"day": "Friday"}
 
 
 async def test_transfer_survives_twilio_stopping_the_stream_first(tmp_path, store, stub):

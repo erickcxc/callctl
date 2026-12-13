@@ -78,6 +78,23 @@ def is_backend_error(error: dict[str, Any]) -> bool:
     return not code and "timeout" in msg and "responses" in msg
 
 
+def _failure_key(error: dict[str, Any]) -> tuple[str, str]:
+    """(response id, error code) of a failure report, either part possibly empty."""
+    detail = error.get("detail") if isinstance(error.get("detail"), dict) else None
+    code = (
+        (detail or {}).get("code") if error.get("code") == "response_failed" else error.get("code")
+    )
+    rid = error.get("response_id") or (detail or {}).get("response_id") or ""
+    return str(rid or ""), str(code or "")
+
+
+def _same_failure(a: tuple[str, tuple[str, str]], b: tuple[str, tuple[str, str]]) -> bool:
+    (ch_a, (rid_a, code_a)), (ch_b, (rid_b, code_b)) = a, b
+    if rid_a and rid_a == rid_b:
+        return True
+    return ch_a != ch_b and bool(code_a) and code_a == code_b
+
+
 class _LlmStub:
     """What a handler sees as `params.llm`. Only end_call uses it, to stop the call."""
 
@@ -111,7 +128,7 @@ class LiveTools:
         self._done_calls: set[str] = set()
         self._priced: set[str] = set()
         self._retries = BACKEND_RETRIES
-        self._last_failure: tuple[float, str] = (-1e9, "")
+        self._last_failure: tuple[float, str, tuple[str, str]] = (-1e9, "", ("", ""))
         self.transfer_started = False
         self.tasks: set[asyncio.Task] = set()
         self.ending = False  # set when the call is ending: start no new backend work
@@ -148,11 +165,15 @@ class LiveTools:
             self._record_usage(inner.get("response") or {})
             if kind == "response.completed":
                 self._retries = BACKEND_RETRIES  # a retry is per failure, not per call
-                self._last_failure = (-1e9, "")
+                self._last_failure = (-1e9, "", ("", ""))
             else:
                 response = inner.get("response") or {}
                 await self.on_error(
-                    {"code": "response_failed", "detail": response.get("error")},
+                    {
+                        "code": "response_failed",
+                        "detail": response.get("error"),
+                        "response_id": response.get("id"),
+                    },
                     channel="response",
                 )
 
@@ -161,15 +182,18 @@ class LiveTools:
             if error:
                 logger.info(f"run {self.run_id}: live error, not retried: {error}")
             return
-        # One failure can be reported twice, once on each channel (a nested
-        # response.failed and a top-level error). Only a report on the other channel
-        # shortly after counts as the same failure; the retry failing again arrives on
-        # its own channel and is a real second failure.
+        # One failure may be reported twice: a nested response.failed and a top-level
+        # error. Time and channel alone cannot tell that from the retry failing too, so
+        # two reports are one failure only when their details match (same response id,
+        # or the same error code on the other channel). Anything else is a new failure.
         now = time.monotonic()
-        last_at, last_channel = self._last_failure
-        self._last_failure = (now, channel)
-        if channel != last_channel and now - last_at < SAME_FAILURE_SECS:
-            self._last_failure = (-1e9, "")  # the pair is matched; the next one is new
+        key = _failure_key(error)
+        last_at, last_channel, last_key = self._last_failure
+        self._last_failure = (now, channel, key)
+        if now - last_at < SAME_FAILURE_SECS and _same_failure(
+            (channel, key), (last_channel, last_key)
+        ):
+            self._last_failure = (-1e9, "", ("", ""))  # matched; the next one is new
             return
         if self._retries > 0:
             self._retries -= 1
@@ -205,7 +229,12 @@ class LiveTools:
         start = time.perf_counter()
         if self.ending:  # the caller is gone: never act for them
             result_end: Any = {"error": "the call is ending"}
-            self.store.add_tool_call(self.run_id, name, {}, result_end, False, 0.0)
+            try:
+                asked = json.loads(item.get("arguments") or "{}")
+            except ValueError:
+                asked = {}
+            asked = asked if isinstance(asked, dict) else {}
+            self.store.add_tool_call(self.run_id, name, asked, result_end, False, 0.0)
             await self._finish(call_id, result_end, run_llm=False)
             return
         if name == "transfer_call":
