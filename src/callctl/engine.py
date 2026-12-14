@@ -22,17 +22,11 @@ from pipecat.transports.base_transport import BaseTransport
 
 from callctl import providers
 from callctl.cost import UsageObserver
-from callctl.spec import Agent
+from callctl.spec import WRAP_UP, Agent, quiet_note
 from callctl.store import CHECK_IN, PLATFORM_HANGUP, Store, now
 from callctl.tools import ToolConfigError, build_tools
 
 CONNECTED = "(The call has connected.)"
-
-
-WRAP_UP = (
-    "(One minute is left on this call. Finish what you are doing, confirm anything you"
-    " saved, and say a short goodbye.)"
-)
 
 
 async def call_timer(worker, agent: Agent, run_id: str, sleep=asyncio.sleep) -> None:
@@ -57,19 +51,6 @@ async def call_timer(worker, agent: Agent, run_id: str, sleep=asyncio.sleep) -> 
 # the model answers the note with nothing and the idle timer (which restarts only when
 # the agent speaks) never fires again.
 CHECK_IN_GRACE_SECS = 20
-
-
-def quiet_note(agent: Agent, secs: int) -> str:
-    """The note for a quiet caller, worded for the tools this agent really has."""
-    close = (
-        "say a short goodbye and call end_call"
-        if agent.spec.end_call.tool
-        else "say a short goodbye"
-    )
-    return (
-        f"(The caller has said nothing for {secs} seconds. If the conversation is finished,"
-        f" {close}. Otherwise ask once, briefly, if they are still there.)"
-    )
 
 
 class SilenceWatch:

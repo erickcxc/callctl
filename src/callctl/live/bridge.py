@@ -32,6 +32,7 @@ from callctl.live.closing import Closer
 from callctl.live.session import LiveError, LiveSession
 from callctl.live.tools import DEFAULT_BACKEND, LiveTools
 from callctl.live.turns import Turn, TurnLog
+from callctl.live.watch import CallWatch
 from callctl.spec import Agent, SpecError
 from callctl.store import PLATFORM_HANGUP, Store
 from callctl.tools import ToolConfigError, build_tools
@@ -44,6 +45,9 @@ PLAYOUT_QUIET = 0.7  # no new agent audio for this long: the last words are done
 # the platform hang-up prefix, so graders never credit the agent for it.
 CALL_ENDINGS = {"caller hung up", TRANSFERRED, AGENT_ENDED}
 GREET_NOW = "(The call has connected. Greet the caller now.)"
+PCMU_RATE = 8000  # bytes of 8 kHz mu-law audio per second
+PLAYBACK_GRACE = 5.0  # how long past the audio's length a missing mark is believed
+BARGE_SLACK = 0.5  # audio streamed in real time ends just as it is sent: allow for that
 PLAYOUT_TIMEOUT = 10.0  # longest wait for the agent's last words to finish playing
 
 
@@ -144,7 +148,8 @@ class LiveCall:
         session: LiveSession | None = None,
         do_transfer=None,
     ) -> None:
-        self.agent = agent
+        # This runner delivers mid-call notes, so the agent's instructions say they come.
+        self.agent = agent.model_copy(update={"runs_direct": True})
         self.do_transfer = do_transfer
         self.line = line
         self.store = store
@@ -163,8 +168,10 @@ class LiveCall:
         self._agent_last_ms: float | None = None
         self._done = asyncio.Event()
         self._agent_spoke = asyncio.Event()
+        self._audio_until = 0.0  # when the agent audio sent so far should finish playing
         self.tools: LiveTools | None = None
         self.closer: Closer | None = None
+        self.watch: CallWatch | None = None
         self._mcp_clients: list = []
 
     def config(self) -> dict[str, Any]:
@@ -210,6 +217,8 @@ class LiveCall:
             self.ended_by = why
         if self.tools:
             self.tools.ending = True
+        if self.watch:
+            self.watch.stop()  # no nudge or check-in during the play-out after an ending
         self._done.set()
 
     # --- Live events -------------------------------------------------------------------
@@ -218,13 +227,24 @@ class LiveCall:
         delta = event.get("delta")
         if delta:
             self._agent_spoke.set()
+            # Any agent audio counts as heard. The tail of a reply cut off by a barge-in
+            # counts too: telling it from a fast answer by timing hung up healthy calls, so
+            # a caller left waiting after a tail is caught by the quiet-caller timer instead.
+            if self.watch:
+                self.watch.on_agent_audio()
+            now = time.monotonic()
+            secs = len(delta) * 3 / 4 / PCMU_RATE  # base64 length to bytes to seconds
+            self._audio_until = max(now, self._audio_until) + secs
             await self.line.play(delta)
 
     async def _on_caller_words(self, event: dict[str, Any]) -> None:
         # The caller is talking. Anything of the agent's still queued is stale: drop it,
         # as a person would stop mid-sentence.
+        # Cut off: the agent's audio could still be playing, not just unconfirmed by a mark.
+        barged_in = self.line.playing and time.monotonic() < self._audio_until + BARGE_SLACK
         if self.line.playing:
             await self.line.clear()
+            self._audio_until = time.monotonic()  # the dropped audio will never play
             if self.closer:
                 self.closer.on_barge_in()
         self.turns.add("caller", event.get("delta", ""), event.get("start_ms"), event.get("end_ms"))
@@ -238,6 +258,20 @@ class LiveCall:
         )
         if event.get("delta") and not late:
             self._agent_turn_open = False
+        if event.get("delta") and self.watch:
+            # Words that ended before the agent's last words were already answered, unless
+            # they cut the agent off: then the reply they interrupted never finished. Timing
+            # is approximate, so words that overlap the agent's last ones still owe a reply.
+            end = event.get("end_ms")
+            answered = (
+                isinstance(end, (int, float))
+                and self._agent_last_ms is not None
+                and end <= self._agent_last_ms
+            )
+            # Words after the agent's standing goodbye ("Bye!") need no answer either,
+            # unless they cut it off ("Wait, one more thing").
+            after_goodbye = bool(self.closer and self.closer.goodbye_stands)
+            self.watch.on_caller_words(owes_reply=barged_in or not (after_goodbye or answered))
         if self.closer and event.get("delta"):
             self.closer.on_caller_words()
 
@@ -399,10 +433,20 @@ class LiveCall:
             # Greet first: it starts the session timeline, and a caller who hears silence
             # after "hello" hangs up. The greeting itself is in the instructions.
             await s.send(protocol.instructions_append(GREET_NOW))
+            self.watch = CallWatch(
+                agent,
+                send=s.send,
+                record=lambda text: self.store.add_turn(self.run_id, "system", text),
+                end=self.end,
+                busy=self._busy,
+                closing=lambda: bool(self.closer and self.closer.closing),
+                greeting=GREET_NOW,
+            )
             tasks = [
                 asyncio.create_task(self._pump_caller()),
                 asyncio.create_task(self._cap()),
                 asyncio.create_task(self._watch_session()),
+                asyncio.create_task(self.watch.run()),
             ]
             await self._done.wait()
             played = bool(self.closer and self.closer.played_out)
@@ -471,6 +515,14 @@ class LiveCall:
             self.store.end_run(self.run_id, status)
             logger.info(f"run {self.run_id} ended: {why}")
         return self.run_id
+
+    def _busy(self) -> bool:
+        """Someone is still at work: the agent's audio is playing, or a tool or the
+        backend is running. The safety timers do not count this time as silence."""
+        # A lost Twilio mark leaves the line "playing" forever, so trust it only until the
+        # audio sent could have played, plus a grace period.
+        playing = self.line.playing and time.monotonic() < self._audio_until + PLAYBACK_GRACE
+        return playing or bool(self.tools and self.tools.busy)
 
     def _outcome_recorded(self) -> bool:
         oc = self.agent.spec.outcome
