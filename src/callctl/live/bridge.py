@@ -13,7 +13,7 @@ is played back as received. callctl keeps the parts the API leaves to the client
 - Tools, run on the backend model GPT-Live delegates to (see tools.py).
 - With `end_call.closing`, the code-owned ending (see closing.py).
 
-The safety timers build on this (see the plan).
+The safety timers build on this (see `watch.py`).
 """
 
 from __future__ import annotations
