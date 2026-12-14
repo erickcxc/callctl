@@ -141,6 +141,7 @@ class LiveTools:
         self._last_failure: tuple[float, str, tuple[str, str]] = (-1e9, "", ("", ""))
         self.transfer_started = False
         self._responding_since: float | None = None
+        self.responses = 0  # backend responses started this call
         self.tasks: set[asyncio.Task] = set()
         self.ending = False  # set when the call is ending: start no new backend work
 
@@ -174,6 +175,7 @@ class LiveTools:
                 task.add_done_callback(self.tasks.discard)
         elif kind == "response.created":
             self._responding_since = time.monotonic()
+            self.responses += 1  # calls in one response share a number; a resend is later
         elif kind in RESPONSE_DONE:
             self._responding_since = None
             self._record_usage(inner.get("response") or {})

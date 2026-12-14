@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import math
 import os
 import re
 import time
@@ -150,6 +151,12 @@ def join_spelled(value) -> str:
     words: list[str] = []
     run = ""  # consecutive single letters spoken with spaces belong to one word
     for token in text.split():
+        if any(c.isdigit() for c in token):  # a house or unit number: keep it as given
+            if run:
+                words.append(run.lower())
+                run = ""
+            words.append(token)
+            continue
         parts = token.split("-")
         single = sum(len(_name_chars(p, "")) <= 1 for p in parts)
         if single >= 2 and single >= len(parts) - 1:
@@ -167,24 +174,187 @@ def join_spelled(value) -> str:
         words.append(word)
     if run:
         words.append(run.lower())
-    return " ".join(_name_case(w) for w in words if w)
+    return " ".join(w if any(c.isdigit() for c in w) else _name_case(w) for w in words if w)
 
 
-def webhook_schema(tool: WebhookToolSpec, context: dict, record: Recorder) -> FunctionSchema:
-    async def handler(params: FunctionCallParams) -> None:
-        args = dict(params.arguments)
-        for k, p in tool.parameters.items():
-            if p.spelled and k in args:
-                args[k] = join_spelled(args[k])
-        start = time.perf_counter()
+MAX_ARG_CHARS = 4000  # longest text value passed to a webhook; longer is cut and logged
+# Values a model writes when it has nothing: treated as absent, never sent as text.
+EMPTY_VALUES = {"", "null", "undefined"}
+# Words that can also be a real answer ("none" for allergies, "Na" as a surname): absent only
+# in optional fields, so a required field never refuses a value the caller really gave. A
+# value that is one of a parameter's enum choices is always real.
+SOFT_EMPTY = {"none", "n/a", "na", "unknown", "not provided"}
+# Commas only as thousands separators: "1,200" is 1200, "1,5" is refused, not read as 15.
+THOUSANDS = re.compile(r"[+-]?\d{1,3}(,\d{3})+(\.\d+)?")
+_TRUE = {"true", "yes", "y", "1"}
+_FALSE = {"false", "no", "n", "0"}
+
+
+def _as_text(v: object) -> str:
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, (dict, list)):
+        return json.dumps(v, ensure_ascii=False)
+    return str(v)
+
+
+def _as_number(v: object, whole: bool) -> int | float | None:
+    if isinstance(v, bool):
+        return None
+    text = str(v).strip()
+    if "_" in text:  # Python reads "1_000"; a caller's number never looks like that
+        return None
+    if "," in text:
+        if not THOUSANDS.fullmatch(text):
+            return None
+        text = text.replace(",", "")
+    if whole:
         try:
-            ok, result = await call_webhook(tool, args, context)
-        except ToolConfigError as e:
-            ok, result = False, {"error": str(e)}
+            return int(text)  # exact, however large
+        except ValueError:
+            pass
+    try:
+        num = float(text)
+    except ValueError:
+        return None
+    if not math.isfinite(num) or (whole and not num.is_integer()):
+        return None
+    return int(num) if whole else num
+
+
+def clean_args(tool: WebhookToolSpec, args: dict) -> tuple[dict, str | None]:
+    """Check a model's arguments against the tool's parameters before the webhook sees them.
+
+    Unknown names are dropped, empty placeholders ("null", "n/a") are treated as absent,
+    numbers, booleans and enum values are converted where unambiguous, and spelled values
+    are joined. Returns the clean arguments, or an error for the model (bad value, or a
+    required value missing), in which case the webhook is not called. A tool that declares
+    no parameters gets its arguments as sent.
+    """
+    if not tool.parameters:
+        return dict(args), None
+    out: dict = {}
+    problems: list[str] = []
+    for k, p in tool.parameters.items():
+        if k not in args or args[k] is None:
+            continue
+        v = args[k]
+        if isinstance(v, str):
+            v = v.strip()
+            word = v.lower()
+            choice = p.enum and any(e.lower() == word for e in p.enum)
+            soft = word in SOFT_EMPTY and k not in tool.required
+            if (word in EMPTY_VALUES or soft) and not choice:
+                continue
+        if p.type == "string":
+            v = _as_text(v)
+            if len(v) > MAX_ARG_CHARS:
+                logger.warning(f"tool {tool.name}: {k} cut to {MAX_ARG_CHARS} characters")
+                v = v[:MAX_ARG_CHARS]
+            if p.enum:
+                match = next((e for e in p.enum if e.lower() == v.lower()), None)
+                if match is None:
+                    problems.append(f"{k} must be one of: {', '.join(p.enum)}")
+                    continue
+                v = match
+            elif p.spelled:
+                v = join_spelled(v)
+        elif p.type in ("number", "integer"):
+            num = _as_number(v, whole=p.type == "integer")
+            if num is None:
+                problems.append(
+                    f"{k} must be {'a whole number' if p.type == 'integer' else 'a number'}"
+                )
+                continue
+            v = num
+        elif p.type == "boolean" and not isinstance(v, bool):
+            word = str(v).lower()
+            if word not in _TRUE | _FALSE:
+                problems.append(f"{k} must be true or false")
+                continue
+            v = word in _TRUE
+        out[k] = v
+    missing = [k for k in tool.required if k not in out]
+    if missing:
+        problems.append(f"missing: {', '.join(missing)}")
+    if problems:
+        return out, "Not saved. " + "; ".join(problems) + ". Ask the caller, then try again."
+    return out, None
+
+
+HOLD_LIMIT = 3  # holds of one word at most, whatever the backend reports
+
+
+def webhook_schema(
+    tool: WebhookToolSpec,
+    context: dict,
+    record: Recorder,
+    agent_said: Callable[[], str] | None = None,
+    note: Callable[[str], None] | None = None,
+    holds: dict[tuple[str, str], list[int]] | None = None,
+    backend_turn: Callable[[], int] | None = None,
+) -> FunctionSchema:
+    """With `agent_said` (what the agent has said so far), a spelled field that is a near
+    miss of the agent's read-back holds the save once and asks the backend to use the
+    spelling the caller confirmed; what it sends next is saved. Each hold, and each value
+    kept after one, is passed to `note` for the call record. `holds` is shared by every tool
+    of one call, so a word held once is not held again by the next tool. `backend_turn`
+    numbers the backend's responses: a word passes only when sent in a later response than
+    the one it was held in, so two calls in one response are both held."""
+    # (field, saved word) -> [response it was first held in, times held]
+    asked = holds if holds is not None else {}
+    sends = iter(range(1, 1 << 62))  # without backend_turn, every send is its own turn
+
+    def turn() -> int:
+        return backend_turn() if backend_turn is not None else next(sends)
+
+    async def handler(params: FunctionCallParams) -> None:
+        raw = dict(params.arguments)
+        args, problem = clean_args(tool, raw)
+        refused = problem is not None  # recorded with what the model sent, to show why
+        if not problem and agent_said is not None:
+            from callctl.readback import ask, mismatches
+
+            found = mismatches(tool, args, agent_said())
+            now = turn()
+            # A word is held until a later response sends it again, and never more than
+            # HOLD_LIMIT times, so a backend that reports no responses cannot loop.
+            open_ = [
+                m
+                for m in found
+                if asked.get((m.field, m.saved), [now, 0])[0] >= now
+                and asked.get((m.field, m.saved), [now, 0])[1] < HOLD_LIMIT
+            ]
+            if open_:
+                problem = ask(tool, open_)
+                for m in open_:
+                    key = (m.field, m.saved)
+                    if key not in asked:
+                        asked[key] = [now, 0]
+                        _note(
+                            f"Held {tool.name}: {m.field} {m.saved!r}, read back as {m.letters()}."
+                        )
+                    asked[key][1] += 1
+            else:
+                for m in found:
+                    _note(f"Saved {m.field} {m.saved!r} after the read-back check.")
+        start = time.perf_counter()
+        if problem:  # never send a webhook a record it would have to reject or fix
+            ok, result = False, {"error": problem}
+        else:
+            try:
+                ok, result = await call_webhook(tool, args, context)
+            except ToolConfigError as e:
+                ok, result = False, {"error": str(e)}
         ms = (time.perf_counter() - start) * 1000
-        record(tool.name, args, result, ok, ms)
+        record(tool.name, raw if refused else args, result, ok, ms)
         logger.info(f"tool {tool.name} ok={ok} {ms:.0f}ms")
         await params.result_callback(result)
+
+    def _note(text: str) -> None:
+        logger.info(text)
+        if note:
+            note(text)
 
     return FunctionSchema(
         name=tool.name,
@@ -296,13 +466,28 @@ async def build_tools(
     channel: str,
     do_transfer: TransferHandler | None = None,
     caller: str | None = None,
+    agent_said: Callable[[], str] | None = None,
+    backend_turn: Callable[[], int] | None = None,
 ) -> tuple[list[FunctionSchema], list]:
-    """All tool schemas for one call, plus the MCP clients to close afterwards."""
+    """All tool schemas for one call, plus the MCP clients to close afterwards. With
+    `agent_said`, spelled fields are checked against the agent's read-backs, and each
+    hold is written to the call record."""
     record = recorder(store, run_id)
     context = {"run_id": run_id, "agent": agent.spec.name, "channel": channel}
     if caller:
         context["caller"] = caller  # caller ID, so your app never has to ask
-    schemas = [webhook_schema(t, context, record) for t in agent.spec.tools]
+
+    def note(text: str) -> None:
+        store.add_turn(run_id, "system", text)
+
+    holds: dict[tuple[str, str], list[int]] = {}
+    if agent_said is not None and backend_turn is None:  # one count for every tool
+        sends = iter(range(1, 1 << 62))
+        backend_turn = lambda: next(sends)  # noqa: E731
+    schemas = [
+        webhook_schema(t, context, record, agent_said, note, holds, backend_turn)
+        for t in agent.spec.tools
+    ]
     if agent.spec.end_call.tool:
         guard = None
         oc = agent.spec.outcome

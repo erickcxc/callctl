@@ -578,3 +578,305 @@ async def test_backend_tokens_are_priced_once_per_response(tmp_path, store, stub
     assert len(rows) == 1 and rows[0]["prompt_tokens"] == 1200
     cost = price_run(store, run_id)
     assert cost["by_model"]["gpt-6-luna"] == pytest.approx((1200 * 0.10 + 80 * 0.50) / 1e6)
+
+
+# --- the record (part 4) ----------------------------------------------------------------
+
+
+def recording_agent(tmp_path, url: str, **realtime) -> Agent:
+    spec = AgentSpec(
+        name="desk",
+        greeting="Thanks for calling.",
+        mode="realtime",
+        realtime={"provider": "openai-live", "engine": "direct", **realtime},
+        tools=[
+            {
+                "name": "book_visit",
+                "description": "Book the visit.",
+                "url": url + "/hooks/book_visit",
+                "secret_env": "STUB_SECRET",
+                "parameters": {
+                    "last_name": {"type": "string", "spelled": True},
+                    "street": {"type": "string", "spelled": True, "description": "Street name"},
+                },
+                "required": ["last_name", "street"],
+            }
+        ],
+        outcome={"tool": "book_visit", "name": "booked visit"},
+    )
+    return Agent(spec=spec, path=tmp_path, prompt_text="VOICE-ONLY RULES: be warm and brief.")
+
+
+async def test_the_backend_gets_recorder_instructions_not_the_voice_prompt(tmp_path, store, stub):
+    url, _ = stub
+    agent = recording_agent(tmp_path, url, backend_notes="A booking needs a time window.")
+    async with FakeLive() as fake:
+        call, twilio, task = await start(tmp_path, store, fake, url, agent=agent)
+        twilio.push({"event": "stop"})
+        await asyncio.wait_for(task, 5)
+    session = fake.of("session.start")[0]["session"]
+    backend = session["delegation"]["responses"]["instructions"]
+    assert "VOICE-ONLY RULES" in session["instructions"]
+    # The recording rules come first; the voice prompt follows only as background.
+    assert backend.startswith("You record the results of a live phone call.")
+    rules, background = backend.split("Background: the voice agent's own instructions")
+    assert "VOICE-ONLY RULES" not in rules and background.endswith("be warm and brief.")
+    assert "You never speak to the caller" in backend
+    assert "Call book_visit as soon as the caller has confirmed" in backend
+    # A held or refused save must be retried; only a success ends it.
+    assert "If a call comes back held or refused, fix what it says and call it again." in backend
+    assert "Once a call succeeds, never call it again." in backend
+    assert "exactly once" not in backend
+    assert "It needs: last_name; street (Street name)." in backend
+    assert "reply with one short sentence naming what is missing" in backend
+    assert "the spelled letters win" in backend
+    assert "digits only" in backend
+    assert "Right now it is" in backend  # dates resolve on the backend too
+    assert "write it in the language the caller is speaking" in backend
+    assert rules.rstrip().endswith("A booking needs a time window.")
+
+
+async def read_back_call(tmp_path, store, fake, url, caller_says: str, sends: list[dict]):
+    call, twilio, task = await start(
+        tmp_path, store, fake, url, agent=recording_agent(tmp_path, url)
+    )
+    await fake.emit(
+        {
+            "type": "session.output_transcript.delta",
+            "delta": "So that's T H A O, on V E R N O R. Is that right?",
+        }
+    )
+    await fake.emit({"type": "session.input_transcript.delta", "delta": caller_says})
+    for n, args in enumerate(sends, 1):  # each send in its own backend response
+        await fake.emit({"type": "response.event", "event": {"type": "response.created"}})
+        await fake.emit(fn_call(f"c{n}", "book_visit", args))
+        await until(lambda n=n: len(fake.of("response.item.create")) == n)
+    outputs = [json.loads(e["item"]["output"]) for e in fake.of("response.item.create")]
+    twilio.push({"event": "stop"})
+    run_id = await asyncio.wait_for(task, 5)
+    return run_id, outputs
+
+
+async def test_a_spelling_off_the_read_back_is_held_and_the_backend_fixes_it(tmp_path, store, stub):
+    url, out = stub
+    async with FakeLive() as fake:
+        run_id, outputs = await read_back_call(
+            tmp_path,
+            store,
+            fake,
+            url,
+            "Yes, Verner.",
+            [
+                {"last_name": "T-H-A-O", "street": "Verner"},  # from the caller transcript
+                {"last_name": "T-H-A-O", "street": "Vernor"},  # after the hold
+            ],
+        )
+    assert outputs[0]["error"].startswith(
+        "Not saved yet: street 'Verner' may differ from the spelling the agent read back."
+    )
+    [sent] = [json.loads(line) for line in out.read_text().splitlines()]  # one webhook call
+    assert sent["arguments"] == {"last_name": "Thao", "street": "Vernor"}
+    held, saved = store.tool_calls(run_id)
+    assert not held["ok"] and saved["ok"]
+    notes = [t["text"] for t in store.turns(run_id) if t["role"] == "system"]
+    assert "Held book_visit: street 'Verner', read back as V-E-R-N-O-R." in notes
+
+
+async def test_a_caller_correction_wins_over_the_read_back(tmp_path, store, stub):
+    url, out = stub
+    async with FakeLive() as fake:
+        run_id, outputs = await read_back_call(
+            tmp_path,
+            store,
+            fake,
+            url,
+            "No, it's V E R N E R, with an E.",
+            [{"last_name": "Thao", "street": "Verner"}, {"last_name": "Thao", "street": "Verner"}],
+        )
+    [sent] = [json.loads(line) for line in out.read_text().splitlines()]
+    assert sent["arguments"]["street"] == "Verner"  # what the caller said, not the agent
+    notes = [t["text"] for t in store.turns(run_id) if t["role"] == "system"]
+    assert "Saved street 'Verner' after the read-back check." in notes
+
+
+async def test_a_record_missing_a_required_field_never_reaches_the_webhook(tmp_path, store, stub):
+    url, out = stub
+    async with FakeLive() as fake:
+        call, twilio, task = await start(
+            tmp_path, store, fake, url, agent=recording_agent(tmp_path, url)
+        )
+        await fake.emit(fn_call("c1", "book_visit", {"last_name": "Thao", "street": "null"}))
+        await until(lambda: fake.of("response.create"))
+        output = json.loads(fake.of("response.item.create")[0]["item"]["output"])
+        twilio.push({"event": "stop"})
+        await asyncio.wait_for(task, 5)
+    assert not out.exists() or not out.read_text().strip()
+    assert output == {"error": "Not saved. missing: street. Ask the caller, then try again."}
+
+
+def test_backend_notes_need_the_direct_engine():
+    with pytest.raises(ValueError, match="backend_notes only applies with engine: direct"):
+        AgentSpec(
+            name="desk",
+            greeting="Hi.",
+            mode="realtime",
+            realtime={"provider": "openai-live", "backend_notes": "x"},
+        )
+
+
+async def test_two_sends_in_one_backend_response_are_both_held(tmp_path, store, stub):
+    url, out = stub
+    async with FakeLive() as fake:
+        call, twilio, task = await start(
+            tmp_path, store, fake, url, agent=recording_agent(tmp_path, url)
+        )
+        await fake.emit(
+            {"type": "session.output_transcript.delta", "delta": "That's V E R N O R, right?"}
+        )
+        await fake.emit({"type": "response.event", "event": {"type": "response.created"}})
+        for n in (1, 2):
+            await fake.emit(
+                fn_call(f"c{n}", "book_visit", {"last_name": "Thao", "street": "Verner"})
+            )
+        await until(lambda: len(fake.of("response.item.create")) == 2)
+        outputs = [json.loads(e["item"]["output"]) for e in fake.of("response.item.create")]
+        twilio.push({"event": "stop"})
+        await asyncio.wait_for(task, 5)
+    assert all(o["error"].startswith("Not saved yet") for o in outputs)
+    assert not out.exists() or not out.read_text().strip()
+
+
+async def test_the_agents_turns_are_kept_apart_for_the_read_back(tmp_path, store, stub):
+    url, out = stub
+    async with FakeLive() as fake:
+        call, twilio, task = await start(
+            tmp_path, store, fake, url, agent=recording_agent(tmp_path, url)
+        )
+        await fake.emit({"type": "session.output_transcript.delta", "delta": "So that's T H A O"})
+        await fake.emit({"type": "session.input_transcript.delta", "delta": "Mm-hm."})
+        await fake.emit({"type": "session.output_transcript.delta", "delta": "Is that right?"})
+        await fake.emit({"type": "response.event", "event": {"type": "response.created"}})
+        await fake.emit(fn_call("c1", "book_visit", {"last_name": "Thao", "street": "Vernor"}))
+        await until(lambda: fake.of("response.item.create"))
+        output = json.loads(fake.of("response.item.create")[0]["item"]["output"])
+        twilio.push({"event": "stop"})
+        await asyncio.wait_for(task, 5)
+    assert "Not saved yet" not in str(output)  # "T H A O" + "Is" never reads as "THA"
+    assert out.read_text().strip()
+
+
+async def test_a_caller_correction_the_agent_spells_back_is_saved_at_once(tmp_path, store, stub):
+    url, out = stub
+    async with FakeLive() as fake:
+        call, twilio, task = await start(
+            tmp_path, store, fake, url, agent=recording_agent(tmp_path, url)
+        )
+        await fake.emit({"type": "session.output_transcript.delta", "delta": "On V E R N O R?"})
+        await fake.emit({"type": "session.input_transcript.delta", "delta": "No, with an E."})
+        await fake.emit(
+            {"type": "session.output_transcript.delta", "delta": "V E R N E R. Got it."}
+        )
+        await fake.emit({"type": "response.event", "event": {"type": "response.created"}})
+        await fake.emit(fn_call("c1", "book_visit", {"last_name": "Thao", "street": "Verner"}))
+        await until(lambda: fake.of("response.item.create"))
+        output = json.loads(fake.of("response.item.create")[0]["item"]["output"])
+        twilio.push({"event": "stop"})
+        await asyncio.wait_for(task, 5)
+    assert "Not saved yet" not in str(output)
+    [sent] = [json.loads(line) for line in out.read_text().splitlines()]
+    assert sent["arguments"]["street"] == "Verner"
+
+
+async def test_a_response_ending_between_two_sends_does_not_let_the_second_through(
+    tmp_path, store, stub
+):
+    url, out = stub
+    async with FakeLive() as fake:
+        call, twilio, task = await start(
+            tmp_path, store, fake, url, agent=recording_agent(tmp_path, url)
+        )
+        await fake.emit(
+            {"type": "session.output_transcript.delta", "delta": "That's V E R N O R, right?"}
+        )
+        args = {"last_name": "Thao", "street": "Verner"}
+        await fake.emit({"type": "response.event", "event": {"type": "response.created"}})
+        await fake.emit(fn_call("c1", "book_visit", args))
+        await asyncio.sleep(0.05)
+        await fake.emit(fn_call("c2", "book_visit", args))
+        await fake.emit(
+            {"type": "response.event", "event": {"type": "response.completed", "response": {}}}
+        )
+        await until(lambda: len(fake.of("response.item.create")) == 2)
+        outputs = [json.loads(e["item"]["output"]) for e in fake.of("response.item.create")]
+        twilio.push({"event": "stop"})
+        await asyncio.wait_for(task, 5)
+    assert all(o["error"].startswith("Not saved yet") for o in outputs)
+    assert not out.exists() or not out.read_text().strip()
+
+
+@pytest.mark.parametrize(
+    "turns",
+    [
+        [("So that's T H A O", 0, 1000), ("Is that right?", 1100, 1800)],  # no space between
+        [("So that's T H A O", 0, 1000), (" B is your unit, right?", 4000, 5000)],  # a pause
+    ],
+)
+async def test_two_agent_turns_in_a_row_are_kept_apart(tmp_path, store, stub, turns):
+    url, out = stub
+    async with FakeLive() as fake:
+        call, twilio, task = await start(
+            tmp_path, store, fake, url, agent=recording_agent(tmp_path, url)
+        )
+        for text, start_ms, end_ms in turns:
+            await fake.emit(
+                {
+                    "type": "session.output_transcript.delta",
+                    "delta": text,
+                    "start_ms": start_ms,
+                    "end_ms": end_ms,
+                }
+            )
+        await fake.emit({"type": "response.event", "event": {"type": "response.created"}})
+        await fake.emit(fn_call("c1", "book_visit", {"last_name": "Thao", "street": "Vernor"}))
+        await until(lambda: fake.of("response.item.create"))
+        output = json.loads(fake.of("response.item.create")[0]["item"]["output"])
+        twilio.push({"event": "stop"})
+        await asyncio.wait_for(task, 5)
+    assert "Not saved yet" not in str(output)
+
+
+async def test_a_caller_backchannel_over_a_spelling_does_not_split_it(tmp_path, store, stub):
+    url, out = stub
+    async with FakeLive() as fake:
+        call, twilio, task = await start(
+            tmp_path, store, fake, url, agent=recording_agent(tmp_path, url)
+        )
+
+        async def agent(text, start_ms, end_ms):
+            await fake.emit(
+                {
+                    "type": "session.output_transcript.delta",
+                    "delta": text,
+                    "start_ms": start_ms,
+                    "end_ms": end_ms,
+                }
+            )
+
+        await agent("Got it, V E R", 0, 1500)
+        # "Mm-hm" spoken during the spelling, its transcript landing mid-way.
+        await fake.emit(
+            {
+                "type": "session.input_transcript.delta",
+                "delta": "Mm-hm.",
+                "start_ms": 1200,
+                "end_ms": 1400,
+            }
+        )
+        await agent(" N O R.", 1500, 2500)
+        await fake.emit({"type": "response.event", "event": {"type": "response.created"}})
+        await fake.emit(fn_call("c1", "book_visit", {"last_name": "Thao", "street": "Verner"}))
+        await until(lambda: fake.of("response.item.create"))
+        output = json.loads(fake.of("response.item.create")[0]["item"]["output"])
+        twilio.push({"event": "stop"})
+        await asyncio.wait_for(task, 5)
+    assert output["error"].startswith("Not saved yet")  # still one read-back: VERNOR

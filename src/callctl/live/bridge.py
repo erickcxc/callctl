@@ -21,6 +21,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import re
 import time
 from typing import Any
 
@@ -44,6 +45,9 @@ PLAYOUT_QUIET = 0.7  # no new agent audio for this long: the last words are done
 CALL_ENDINGS = {"caller hung up", TRANSFERRED, AGENT_ENDED}
 GREET_NOW = "(The call has connected. Greet the caller now.)"
 PLAYOUT_TIMEOUT = 10.0  # longest wait for the agent's last words to finish playing
+
+
+AGENT_TURN_GAP_MS = 1500  # a pause this long in the agent's speech starts a new turn
 
 
 class TwilioLine:
@@ -152,6 +156,11 @@ class LiveCall:
         self.run_id = ""
         self.turns = TurnLog(self._save_turn)
         self.ended_by: str | None = None  # why the call ended, for the trace
+        # Every agent turn, " | " between them. Only the read-back check reads it, so the
+        # spacing it adds (" " before a run-on sentence) never reaches the turn log.
+        self.agent_said = ""
+        self._agent_turn_open = False
+        self._agent_last_ms: float | None = None
         self._done = asyncio.Event()
         self._agent_spoke = asyncio.Event()
         self.tools: LiveTools | None = None
@@ -162,11 +171,10 @@ class LiveCall:
         rt = self.agent.spec.realtime
         delegation = None
         if self.tools and self.tools.schemas:
-            # The backend that runs tools reads the same rules for now; a short recorder
-            # prompt of its own replaces this in a later part.
+            # The backend records; it does not talk. Its recording rules come from the
+            # agent file; the voice prompt follows only as background.
             delegation = self.tools.delegation(
-                self.agent.system_instruction(with_greeting=False, caller=self.caller),
-                rt.backend_reasoning,
+                self.agent.recorder_instruction(caller=self.caller), rt.backend_reasoning
             )
         return protocol.session_config(
             model=self.model,
@@ -220,11 +228,40 @@ class LiveCall:
             if self.closer:
                 self.closer.on_barge_in()
         self.turns.add("caller", event.get("delta", ""), event.get("start_ms"), event.get("end_ms"))
+        # Caller words end the agent's turn only if they began after the agent's last
+        # words: a late transcript or an "mm-hm" over a spelling must not split it.
+        start = event.get("start_ms")
+        late = (
+            isinstance(start, (int, float))
+            and self._agent_last_ms is not None
+            and start < self._agent_last_ms
+        )
+        if event.get("delta") and not late:
+            self._agent_turn_open = False
         if self.closer and event.get("delta"):
             self.closer.on_caller_words()
 
     def _on_agent_words(self, event: dict[str, Any]) -> None:
         self.turns.add("agent", event.get("delta", ""), event.get("start_ms"), event.get("end_ms"))
+        delta = event.get("delta") or ""
+        start, end = event.get("start_ms"), event.get("end_ms")
+        # Keep the agent's turns apart, so "...T H A O" then "Is that right?" never reads
+        # as one letter run. There is no end-of-turn event: a turn ends when the caller
+        # speaks, or after a pause in the agent's speech.
+        if (
+            isinstance(start, (int, float))
+            and self._agent_last_ms is not None
+            and start - self._agent_last_ms > AGENT_TURN_GAP_MS
+        ):
+            self._agent_turn_open = False
+        if delta and not self._agent_turn_open:
+            self.agent_said += " | "
+            self._agent_turn_open = True
+        elif re.match(r"[A-Z][a-z]", delta) and re.search(r"\w$", self.agent_said):
+            self.agent_said += " "  # a new sentence with no space before it
+        self.agent_said += delta
+        if isinstance(end, (int, float)):
+            self._agent_last_ms = end
         if self.closer and event.get("delta"):
             self.closer.on_agent_words(self.turns.open_text())
 
@@ -296,7 +333,14 @@ class LiveCall:
         try:
             try:
                 schemas, self._mcp_clients = await build_tools(
-                    agent, self.store, self.run_id, self.channel, self.do_transfer, self.caller
+                    agent,
+                    self.store,
+                    self.run_id,
+                    self.channel,
+                    self.do_transfer,
+                    self.caller,
+                    agent_said=lambda: self.agent_said,
+                    backend_turn=lambda: self.tools.responses if self.tools else 0,
                 )
             except (ToolConfigError, OSError) as e:
                 status = "error"
