@@ -182,6 +182,70 @@ def agents_validate(name: str, as_json: bool = JsonOpt) -> None:
     _out(data, as_json, text)
 
 
+@agents_app.command("clips")
+def agents_clips(
+    name: str,
+    force: bool = typer.Option(False, "--force", help="Render again even when cached."),
+    check: bool = typer.Option(
+        True, "--check/--no-check", help="Play one clip back and report how the API took it."
+    ),
+    as_json: bool = JsonOpt,
+) -> None:
+    """Render the agent's closing lines as clips in its own voice (OpenAI Live, paid).
+
+    Opens one Live session, at most 60 seconds, only for lines not already cached. A clip
+    is kept only when the transcript matches the line word for word."""
+    import asyncio
+
+    from callctl.cost import _model_key, load_pricing
+    from callctl.live import clips, protocol
+    from callctl.live.session import LiveError
+
+    a = _load_ready(name)
+    if not clips.lines_to_render(a):
+        _fail("no closing lines without a clip of their own; set end_call.closing in agent.yaml")
+    model = a.spec.realtime.model or protocol.DEFAULT_MODEL
+    try:
+        report = asyncio.run(clips.Renderer(a, model).render(force=force, check_fixture=check))
+    except LiveError as e:
+        _fail(str(e))
+    except SpecError as e:
+        _fail(f"{e} (render it again with --force)")
+    rows = [vars(r) for r in report.lines]
+    usd = None
+    if report.seconds is not None:
+        prices = load_pricing()
+        key = _model_key(model, prices)
+        rate = (prices.get(key) or {}).get("active") if key else None
+        usd = round(report.seconds / 60 * rate, 4) if rate else None
+    data = {
+        "lines": rows,
+        "session_opened": report.opened,
+        "seconds": report.seconds,
+        "usd": usd,
+        "fixture": report.fixture,
+    }
+    text = []
+    for r in report.lines:
+        text.append(f"{r.name}: {r.status}" + (f" ({r.path})" if r.status != "failed" else ""))
+        if r.status == "failed":
+            text.append(f"  {r.why} after {r.tries} tries")
+            text += [f"  heard: {h!r}" for h in r.heard]
+    if report.seconds is not None:
+        text.append(f"session: {report.seconds:.0f} s" + (f", about ${usd}" if usd else ""))
+    elif report.opened:
+        text.append("session: lost before it closed; billable seconds unknown")
+    if report.fixture:
+        f = report.fixture
+        text.append(
+            f"playback check: accepted={f['accepted']} played={f['played']}"
+            + (f" error={f['error']}" if f["error"] else "")
+        )
+    _out(data, as_json, "\n".join(text))
+    if any(r.status == "failed" for r in report.lines):
+        raise typer.Exit(1)
+
+
 @agents_app.command("show")
 def agents_show(name: str, as_json: bool = JsonOpt) -> None:
     """Show an agent's resolved spec."""

@@ -648,3 +648,72 @@ async def test_the_closing_waits_for_playback_once(tmp_path, store, stub):
         await fake.emit(says(OUTCOME_LINE))
         await asyncio.wait_for(task, 5)
     assert len(waits) == 1
+
+
+# --- rendered clips (callctl agents clips) -----------------------------------------------
+
+
+def write_rendered(tmp_path, line: str) -> bytes:
+    from callctl.live import clips, protocol
+
+    frames = b"\x10\x00" * 2400  # 0.1 s at 24 kHz
+    clips.write_wav(tmp_path / clips.clip_rel(protocol.DEFAULT_MODEL, None, line), frames)
+    return frames
+
+
+async def test_a_rendered_clip_for_the_line_plays_with_no_cue(tmp_path, store, stub):
+    frames = write_rendered(tmp_path, OUTCOME_LINE)
+    async with FakeLive() as fake:
+        call, twilio, task = await start(make_agent(tmp_path, stub), store, fake)
+        await fake.emit(fn_call("c1", "book_visit", {"day": "Friday"}))
+        await until(lambda: fake.of("session.output_audio.fixture.play"))
+        play = fake.of("session.output_audio.fixture.play")[0]
+        assert base64.b64decode(play["audio"]) == frames
+        for kind in ("playing", "played"):
+            await fake.emit(
+                {
+                    "type": f"session.output_audio.fixture.{kind}",
+                    "client_event_id": play["event_id"],
+                }
+            )
+        run_id = await asyncio.wait_for(task, 5)
+    assert say_exactly(OUTCOME_LINE) not in cues(fake)
+    assert ended(store, run_id) == f"{PLATFORM_HANGUP} closing spoken."
+
+
+async def test_an_edited_line_never_plays_the_old_clip(tmp_path, store, stub):
+    write_rendered(tmp_path, "You're booked. Goodbye.")  # rendered for an older line
+    async with FakeLive() as fake:
+        call, twilio, task = await start(make_agent(tmp_path, stub), store, fake)
+        await fake.emit(fn_call("c1", "book_visit", {"day": "Friday"}))
+        await until(lambda: say_exactly(OUTCOME_LINE) in cues(fake))
+        assert not fake.of("session.output_audio.fixture.play")
+        await stop(twilio, task)
+
+
+async def test_the_agents_own_clip_wins_over_a_rendered_one(tmp_path, store, stub):
+    write_rendered(tmp_path, OUTCOME_LINE)
+    own = write_clip(tmp_path / "booked.wav")
+    async with FakeLive() as fake:
+        call, twilio, task = await start(
+            make_agent(tmp_path, stub, outcome_audio="booked.wav"), store, fake
+        )
+        await fake.emit(fn_call("c1", "book_visit", {"day": "Friday"}))
+        await until(lambda: fake.of("session.output_audio.fixture.play"))
+        assert base64.b64decode(fake.of("session.output_audio.fixture.play")[0]["audio"]) == own
+        await stop(twilio, task)
+
+
+async def test_a_damaged_rendered_clip_is_cued_instead_of_ending_the_call(tmp_path, store, stub):
+    from callctl.live import clips, protocol
+
+    rel = clips.clip_rel(protocol.DEFAULT_MODEL, None, OUTCOME_LINE)
+    (tmp_path / "clips").mkdir()
+    (tmp_path / rel).write_text("version https://git-lfs.github.com/spec/v1\n")
+    async with FakeLive() as fake:
+        call, twilio, task = await start(make_agent(tmp_path, stub), store, fake)
+        await fake.emit(fn_call("c1", "book_visit", {"day": "Friday"}))
+        await until(lambda: say_exactly(OUTCOME_LINE) in cues(fake))
+        await fake.emit(says(OUTCOME_LINE))
+        run_id = await asyncio.wait_for(task, 5)
+    assert ended(store, run_id) == f"{PLATFORM_HANGUP} closing spoken."
