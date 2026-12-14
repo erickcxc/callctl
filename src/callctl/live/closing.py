@@ -32,7 +32,7 @@ from typing import Any
 
 from loguru import logger
 
-from callctl.live import protocol
+from callctl.live import clips, protocol
 from callctl.live.session import LiveSession
 from callctl.spec import CLIP_RATE, Agent, ClosingSpec, load_clip
 
@@ -103,9 +103,18 @@ class Closer:
         self._end = end
         self._goodbye = re.compile(spec.goodbye, re.IGNORECASE)
         self._hold = re.compile(spec.hold, re.IGNORECASE)
+        # A clip of the agent's own, else one rendered for this exact line and voice
+        # (`callctl agents clips`), else none: the agent is cued to read the line.
+        model = agent.spec.realtime.model or protocol.DEFAULT_MODEL
+        voice = agent.spec.realtime.voice
         self.clips = {
-            "outcome": load_clip(agent.path, spec.outcome_audio) if spec.outcome_audio else None,
-            "fallback": load_clip(agent.path, spec.fallback_audio) if spec.fallback_audio else None,
+            name: load_clip(agent.path, own)
+            if own
+            else (clips.cached(agent.path, model, voice, line) if line else None)
+            for name, own, line in (
+                ("outcome", spec.outcome_audio, spec.outcome),
+                ("fallback", spec.fallback_audio, spec.fallback),
+            )
         }
         self.stopped = False
         self.closing = False  # the closing is decided: start no other path

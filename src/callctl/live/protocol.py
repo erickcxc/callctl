@@ -14,6 +14,7 @@ import uuid
 from typing import Any
 
 LIVE_URL = "wss://api.openai.com/v1/live/sessions"
+DEFAULT_MODEL = "gpt-live-1"
 PHONE_FORMAT = {"type": "audio/pcmu", "rate": 8000}
 # Appended context is limited to 500 tokens; keep each append well under it.
 APPEND_MAX_CHARS = 1500

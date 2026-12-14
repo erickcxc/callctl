@@ -16,8 +16,16 @@ from websockets.asyncio.server import serve
 
 class FakeLive:
     def __init__(
-        self, *, start_error: dict | None = None, seconds: int = 42, refuse: int | None = None
+        self,
+        *,
+        start_error: dict | None = None,
+        seconds: int = 42,
+        refuse: int | None = None,
+        script: Any = None,
     ) -> None:
+        # script(event, fake): an async hook run on every client event after the built-in
+        # replies, for tests that need the server to answer (speak a line, play a clip).
+        self.script = script
         self.refuse = refuse  # answer the HTTP upgrade with this status (401, 429, 500)
         self.received: list[dict[str, Any]] = []
         self.auth: str | None = None
@@ -79,7 +87,9 @@ class FakeLive:
                     await conn.send(
                         json.dumps({"type": ack, "client_event_id": eid, "start_ms": 0})
                     )
-                elif kind == "session.close":
+                if self.script and kind != "session.close":
+                    await self.script(event, self)
+                if kind == "session.close":
                     await conn.send(
                         json.dumps(
                             {

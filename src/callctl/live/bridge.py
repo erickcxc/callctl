@@ -35,7 +35,7 @@ from callctl.spec import Agent, SpecError
 from callctl.store import PLATFORM_HANGUP, Store
 from callctl.tools import ToolConfigError, build_tools
 
-DEFAULT_MODEL = "gpt-live-1"
+DEFAULT_MODEL = protocol.DEFAULT_MODEL
 AGENT_ENDED = "agent ended the call"
 TRANSFERRED = "transferred to a person"
 PLAYOUT_QUIET = 0.7  # no new agent audio for this long: the last words are done
