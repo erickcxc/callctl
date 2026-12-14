@@ -233,6 +233,26 @@ class EndCallSpec(BaseModel):
         return v
 
 
+# Mid-call notes from the platform, shared by both engines.
+WRAP_UP = (
+    "(One minute is left on this call. Finish what you are doing, confirm anything you"
+    " saved, and say a short goodbye.)"
+)
+
+
+def quiet_note(agent: Agent, secs: int) -> str:
+    """The note for a quiet caller, worded for the tools this agent really has."""
+    close = (
+        "say a short goodbye and call end_call"
+        if agent.spec.end_call.tool
+        else "say a short goodbye"
+    )
+    return (
+        f"(The caller has said nothing for {secs} seconds. If the conversation is finished,"
+        f" {close}. Otherwise ask once, briefly, if they are still there.)"
+    )
+
+
 def spoken_duration(secs: int) -> str:
     """600 -> '10 minutes', 90 -> '90 seconds', 3600 -> '60 minutes'."""
     if secs % 60:
@@ -509,6 +529,9 @@ class Agent(BaseModel):
     prompt_text: str
     # business.yaml's time zone, read and checked once by load_agent.
     business_timezone: str | None = None
+    # Set at run time, never from a file: True only while the direct Live runner is the
+    # engine actually running this call. A direct agent in the browser runs on Pipecat.
+    runs_direct: bool = False
 
     def tz(self) -> tzinfo:
         """Where the business is: agent.yaml's timezone, else business.yaml's, else local."""
@@ -687,6 +710,10 @@ class Agent(BaseModel):
         # Pipecat's OpenAI Live service sends only the starting context, so a note added
         # mid-call never reaches the model.
         if self.spec.mode == "realtime":
+            # The direct runner sends notes itself, as instructions or silent context. It
+            # depends on what runs the call, not the spec: browser calls go through Pipecat.
+            if self.runs_direct:
+                return True
             return REGISTRY[self.spec.realtime.provider].midcall_notes
         return True
 

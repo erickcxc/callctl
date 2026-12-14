@@ -413,3 +413,34 @@ async def test_holds_are_limited_per_call_not_per_tool(tmp_path):
         await schema.handler(SimpleNamespace(arguments={"street": "Verner"}, result_callback=cb))
     assert ["Not saved yet" in str(r) for r in out] == [True, True, True, False, False, False]
     store.close()
+
+
+def bundled_scenarios():
+    from pathlib import Path
+
+    import yaml
+
+    agents = Path(__file__).resolve().parent.parent / "agents"
+    for test in sorted(agents.glob("*/tests/*.yaml")):
+        for expected in (yaml.safe_load(test.read_text()) or {}).get("expect_tools") or []:
+            if expected.get("called") is False:  # the scenario expects no call at all
+                continue
+            yield pytest.param(
+                test.parent.parent, expected, id=f"{test.parent.parent.name}/{test.stem}"
+            )
+
+
+@pytest.mark.parametrize(("agent_dir", "expected"), list(bundled_scenarios()))
+def test_every_bundled_scenario_passes_the_argument_checks(agent_dir, expected):
+    """What each scenario expects an agent to send must never be refused by clean_args:
+    the checks guard against model mistakes, not against the agents we ship."""
+    from callctl.spec import load_agent
+
+    tools = {t.name: t for t in load_agent(str(agent_dir)).spec.tools}
+    tool = tools[expected["name"]]
+    args = dict(expected.get("args") or {})
+    for k in tool.required:  # a scenario lists only the fields it checks; fill the rest
+        p = tool.parameters[k]
+        args.setdefault(k, p.enum[0] if p.enum else True if p.type == "boolean" else "x")
+    _, problem = clean_args(tool, args)
+    assert problem is None
