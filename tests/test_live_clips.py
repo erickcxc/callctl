@@ -14,7 +14,7 @@ import wave
 import pytest
 from fake_live import FakeLive
 
-from callctl.live import clips
+from callctl.live import clips, protocol
 from callctl.live.clips import Renderer, clip_rel, exact, trim, ulaw_to_pcm24k
 from callctl.live.session import LiveSession
 from callctl.spec import CLIP_RATE, Agent, AgentSpec, SpecError
@@ -22,7 +22,7 @@ from callctl.spec import CLIP_RATE, Agent, AgentSpec, SpecError
 OUTCOME_LINE = "You're all set for Friday. Thanks for calling, goodbye."
 FALLBACK_LINE = "Thanks for calling. Goodbye."
 LOUD = bytes([0x00, 0x80]) * 800  # 0.2 s of loud mu-law at 8 kHz
-MODEL = "gpt-live-1"
+MODEL = protocol.DEFAULT_MODEL
 
 
 @pytest.fixture(autouse=True)
@@ -214,7 +214,7 @@ def test_editing_a_line_or_voice_changes_the_cache_key():
     base = clip_rel(MODEL, "cedar", FALLBACK_LINE)
     assert clip_rel(MODEL, "cedar", FALLBACK_LINE + " ") != base
     assert clip_rel(MODEL, "marin", FALLBACK_LINE) != base
-    assert clip_rel("gpt-live-1.1", "cedar", FALLBACK_LINE) != base
+    assert clip_rel(MODEL + "-other", "cedar", FALLBACK_LINE) != base
 
 
 # --- the playback check -----------------------------------------------------------------

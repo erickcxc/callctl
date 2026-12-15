@@ -60,6 +60,20 @@ CLIP_UNCONFIRMED = "closing clip sent, playback unconfirmed"
 AGENT_GOODBYE = "agent said goodbye"
 WRAP_UP_NOTHING = "wrap-up: nothing recorded"
 WRAP_UP_LATE = "wrap-up: recorded during the fallback"
+# Every ending the closing decides. A call ended with one of these was closed on purpose
+# by the business side, not caught by a safety net (the call cap or the silence limit).
+ENDINGS = frozenset(
+    {
+        CLOSING_SPOKEN,
+        CLOSING_NOT_READ,
+        CLOSING_NEVER_STARTED,
+        CLOSING_INTERRUPTED,
+        CLIP_UNCONFIRMED,
+        AGENT_GOODBYE,
+        WRAP_UP_NOTHING,
+        WRAP_UP_LATE,
+    }
+)
 
 _WORD = re.compile(r"[a-z0-9']+")
 _SENTENCES = re.compile(r"(?<=[.!?])\s+")

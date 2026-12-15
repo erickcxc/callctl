@@ -93,10 +93,11 @@ class ScenarioSpec(BaseModel):
     caller: CallerSpec
     max_turns: int = Field(10, ge=1, le=30)
     expect_tools: list[ToolExpect] = Field(default_factory=list)
-    # True: the agent itself must hang up (a successful end_call). False: the caller must.
+    # True: the agent's side must hang up (a successful end_call, or the code-owned closing
+    # of end_call.closing). False: the caller must.
     ended_by_agent: bool | None = None
-    # True: the line must close from the business side, by the agent or the platform's own
-    # limits (silence, call cap). Use with a caller who never hangs up.
+    # True: the line must close from the business side: the agent, the closing, or the
+    # platform's own limits (silence, call cap). Use with a caller who never hangs up.
     closed_by_business: bool | None = None
     checks: list[CheckSpec] = Field(default_factory=list)
     pass_probability: float = Field(0.7, gt=0.5, lt=1)
@@ -610,13 +611,19 @@ async def simulate(
 
 def _agent_reply(store: Store, run_id: str) -> str:
     """Everything the agent has said since the caller last spoke. Speech-to-speech models
-    can record one reply as several turns; the caller hears all of them."""
+    can record one reply as several turns; the caller hears all of them. The direct
+    engine saves a turn only when the other side speaks, so its open turn is read too."""
+    from callctl.live.bridge import open_turn
+
+    turns = [(t["role"], t["text"]) for t in store.turns(run_id)]
+    if live := open_turn(run_id):
+        turns.append(live)
     reply: list[str] = []
-    for t in store.turns(run_id):
-        if t["role"] == "caller":
+    for role, text in turns:
+        if role == "caller":
             reply = []
-        elif t["role"] == "agent":
-            reply.append(t["text"].strip())
+        elif role == "agent":
+            reply.append(text.strip())
     return " ".join(p for p in reply if p)
 
 
@@ -648,19 +655,26 @@ def _arg_ok(expected: Any, actual: Any) -> bool:
 
 def _ended_by(store: Store, run_id: str, calls: list[dict], closer: str) -> str:
     """Who ended the call, from what really happened, never from what was expected:
-    "agent" (a successful end_call), "error" (the engine failed), "platform" (the business
-    side closed the line without an end_call: the silence limit or the call cap),
+    "agent" (a successful end_call), "closing" (the code-owned closing of
+    `end_call.closing` ended it on purpose), "error" (the engine failed), "platform" (the
+    business side closed the line as a safety net: the silence limit or the call cap),
     "caller" (the simulated caller hung up) or "nobody" (the simulator gave up: out of
     turns, or done waiting). The platform's safety net is never credited to the agent,
     and a call nobody ended is never credited to the caller."""
+    from callctl.live.closing import ENDINGS
+
     if any(c["name"] == "end_call" and c["ok"] for c in calls):
         return "agent"
     if store.run_status(run_id) == "error":
         return "error"
-    hung_up = any(
-        t["role"] == "system" and t["text"].startswith(PLATFORM_HANGUP) for t in store.turns(run_id)
-    )
-    if closer == "server" or hung_up:
+    reasons = [
+        t["text"].removeprefix(PLATFORM_HANGUP).strip().removesuffix(".")
+        for t in store.turns(run_id)
+        if t["role"] == "system" and t["text"].startswith(PLATFORM_HANGUP)
+    ]
+    if any(r in ENDINGS for r in reasons):
+        return "closing"
+    if closer == "server" or reasons:
         return "platform"
     return "caller" if closer == "caller" else "nobody"
 
@@ -715,7 +729,8 @@ async def grade(
         results.append(
             {
                 "check": "agent ended the call" if sc.ended_by_agent else "caller ended the call",
-                "passed": (who == "agent") if sc.ended_by_agent else (who == "caller"),
+                # A code-owned closing is the agent's side ending the call on purpose.
+                "passed": (who in ("agent", "closing")) if sc.ended_by_agent else (who == "caller"),
                 "detail": who,
             }
         )
@@ -723,7 +738,7 @@ async def grade(
         results.append(
             {
                 "check": "line closed by the business",
-                "passed": (who in ("agent", "platform")) == sc.closed_by_business,
+                "passed": (who in ("agent", "closing", "platform")) == sc.closed_by_business,
                 "detail": who,
             }
         )

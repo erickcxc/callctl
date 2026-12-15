@@ -42,7 +42,8 @@ AGENT_ENDED = "agent ended the call"
 TRANSFERRED = "transferred to a person"
 PLAYOUT_QUIET = 0.7  # no new agent audio for this long: the last words are done
 # Endings that are not the platform closing the line. Everything else is recorded with
-# the platform hang-up prefix, so graders never credit the agent for it.
+# the platform hang-up prefix; graders credit only the closing's own reasons
+# (closing.ENDINGS) to the agent, never a safety net.
 CALL_ENDINGS = {"caller hung up", TRANSFERRED, AGENT_ENDED}
 GREET_NOW = "(The call has connected. Greet the caller now.)"
 PCMU_RATE = 8000  # bytes of 8 kHz mu-law audio per second
@@ -52,6 +53,19 @@ PLAYOUT_TIMEOUT = 10.0  # longest wait for the agent's last words to finish play
 
 
 AGENT_TURN_GAP_MS = 1500  # a pause this long in the agent's speech starts a new turn
+
+# Calls running in this process, by run id. A turn is saved only when the other side
+# speaks (see turns.py), so the simulated caller reads the agent's open turn here: the
+# words a phone caller has already heard.
+_OPEN_TURNS: dict[str, TurnLog] = {}
+
+
+def open_turn(run_id: str) -> tuple[str, str] | None:
+    """The current, not yet saved turn of a running call: (role, text), or None."""
+    log = _OPEN_TURNS.get(run_id)
+    if log is None or log.speaking is None:
+        return None
+    return log.speaking, log.open_text()
 
 
 class TwilioLine:
@@ -345,6 +359,12 @@ class LiveCall:
     async def run(self) -> str:
         """Run the call to the end. Whatever fails, the session is closed, the run is
         ended with a reason, and the caller is not left on an open line."""
+        try:
+            return await self._run()
+        finally:
+            _OPEN_TURNS.pop(self.run_id, None)  # even if the cleanup below raised
+
+    async def _run(self) -> str:
         agent = self.agent
         self.run_id = self.store.start_run(
             agent.spec.name,
@@ -364,6 +384,7 @@ class LiveCall:
         status = "completed"
         started_at: float | None = None
         tasks: list[asyncio.Task] = []
+        _OPEN_TURNS[self.run_id] = self.turns
         try:
             try:
                 schemas, self._mcp_clients = await build_tools(
@@ -491,6 +512,7 @@ class LiveCall:
                     await client.close()
             # Flush only now: transcript deltas for the last words arrive until close.
             self.turns.flush()
+            _OPEN_TURNS.pop(self.run_id, None)  # saved now: nothing is open
             # A transfer that may have reached Twilio (succeeded, or cut off mid-request)
             # keeps the call open; one that cleanly failed does not.
             in_flight = (
@@ -510,7 +532,7 @@ class LiveCall:
             if why in CALL_ENDINGS:
                 self.store.add_turn(self.run_id, "system", f"Call ended: {why}.")
             else:
-                # The business side closed the line; graders must never credit the agent.
+                # The business side closed the line: a closing reason, or a safety net.
                 self.store.add_turn(self.run_id, "system", f"{PLATFORM_HANGUP} {why}.")
             self.store.end_run(self.run_id, status)
             logger.info(f"run {self.run_id} ended: {why}")

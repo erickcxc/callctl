@@ -3,6 +3,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from callctl.live.closing import ENDINGS
 from callctl.sim import (
     SILENCE_FRAME,
     Meter,
@@ -167,6 +168,36 @@ async def test_grading_says_who_really_ended_the_call(
     assert by["agent ended the call"]["passed"] is (who == "agent")
     assert by["agent ended the call"]["detail"] == who
     assert by["line closed by the business"]["passed"] is (who in ("agent", "platform"))
+
+
+@pytest.mark.parametrize(
+    ("reason", "who"),
+    [(r, "closing") for r in sorted(ENDINGS)]
+    + [
+        ("call cap reached", "platform"),  # a safety net, never the agent's doing
+        ("the agent never spoke", "platform"),
+        ("caller silent for 60 seconds", "platform"),
+    ],
+)
+async def test_a_code_owned_closing_counts_as_the_agent_ending_the_call(store, reason, who) -> None:
+    # With end_call.closing, code hangs up after the agent's goodbye or outcome line, so a
+    # good call never has an end_call. Scoring that as "platform" failed every such call.
+    sc = ScenarioSpec.model_validate(
+        {
+            "name": "t",
+            "caller": {"persona": "p", "opener": "o", "hangs_up": False},
+            "ended_by_agent": True,
+            "closed_by_business": True,
+        }
+    )
+    run_id = store.start_run("a1", "sim")
+    store.add_turn(run_id, "system", f"{PLATFORM_HANGUP} {reason}.")
+    store.end_run(run_id)
+    r = await grade(sc, store, run_id, "server", None, Meter())
+    by = {c["check"]: c for c in r["results"]}
+    assert by["agent ended the call"]["detail"] == who
+    assert by["agent ended the call"]["passed"] is (who == "closing")
+    assert by["line closed by the business"]["passed"] is True
 
 
 async def test_caller_check_fails_when_nobody_hung_up(store) -> None:

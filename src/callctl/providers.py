@@ -176,7 +176,7 @@ _ALL = [
         "openai",
         None,
         _openai_live,
-        "OpenAI Live (gpt-live-1), speech to speech",
+        "OpenAI Live (GPT-Live), speech to speech",
         midcall_notes=False,
     ),
     Provider("deepgram", "stt", "DEEPGRAM_API_KEY", "deepgram", "deepgram", _deepgram),

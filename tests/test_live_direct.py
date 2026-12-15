@@ -228,6 +228,40 @@ async def test_call_greets_first_forwards_audio_and_records_a_caller_hang_up(tmp
     assert twilio.closed
 
 
+async def test_simulated_caller_hears_the_agent_before_the_turn_is_saved(tmp_path, store):
+    # A turn is saved only when the other side speaks. The simulated caller reads the
+    # agent's reply mid-call, so it must see the open turn, or it hears silence and says
+    # "hello?" forever (seen on the first paid run of the direct engine).
+    from callctl.live.bridge import open_turn
+    from callctl.sim import _agent_reply
+
+    async def say(kind: str, text: str, start: int, end: int) -> None:
+        await fake.emit({"type": kind, "delta": text, "start_ms": start, "end_ms": end})
+        await asyncio.sleep(0.05)
+
+    async with FakeLive() as fake:
+        call, twilio, task = await start_call(tmp_path, store, fake)
+        agent, caller = "session.output_transcript.delta", "session.input_transcript.delta"
+
+        await say(agent, "Hi, how can I help?", 100, 1500)
+        assert store.turns(call.run_id) == []  # not saved yet
+        assert _agent_reply(store, call.run_id) == "Hi, how can I help?"
+
+        await say(caller, "My furnace is out.", 2000, 3200)
+        assert _agent_reply(store, call.run_id) == ""  # the caller holds the turn
+
+        await say(agent, "Sorry to hear that. ", 3600, 4800)
+        await say(agent, "Tomorrow at ten works.", 5000, 6400)
+        assert _agent_reply(store, call.run_id) == "Sorry to hear that. Tomorrow at ten works."
+
+        twilio.push({"event": "stop"})
+        run_id = await asyncio.wait_for(task, 5)
+
+    # Once the call ends, everything is saved and nothing is left open.
+    assert open_turn(run_id) is None
+    assert _agent_reply(store, run_id) == "Sorry to hear that. Tomorrow at ten works."
+
+
 async def test_caller_talking_over_queued_agent_audio_clears_it(tmp_path, store):
     async with FakeLive() as fake:
         call, twilio, task = await start_call(tmp_path, store, fake)
