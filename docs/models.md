@@ -5,7 +5,7 @@ Bring your own keys. Switch an agent between stacks by editing `mode` in its `ag
 | Mode | Providers | Status |
 |---|---|---|
 | `realtime` | Gemini Live | tested |
-| `realtime` | OpenAI Live (`gpt-live-1`) | experimental, not yet proven end to end (see below) |
+| `realtime` | OpenAI Live (GPT-Live) | experimental, not yet proven end to end (see below) |
 | `cascaded` | STT: Deepgram, OpenAI. LLM: OpenAI, Gemini. TTS: Cartesia, ElevenLabs, OpenAI | built, not yet tested live |
 
 `uv run callctl providers` shows which providers are ready on your machine, never key values.
@@ -19,7 +19,7 @@ realtime:
   engine: direct   # phone and simulated calls only; default is pipecat
 ```
 
-With `engine: direct`, callctl talks to OpenAI's Live API itself (`wss://api.openai.com/v1/live/sessions`, `audio/pcmu` at 8 kHz) instead of going through Pipecat. Twilio and the Live API both carry 8 kHz mu-law, so audio passes through unchanged. callctl keeps the parts the API leaves to the client:
+With `engine: direct`, callctl talks to OpenAI's Live API itself (`wss://api.openai.com/v1/live/sessions`, `audio/pcmu` at 8 kHz) instead of going through Pipecat. The model is `gpt-live-1.1` unless `realtime.model` says otherwise (`gpt-live-1` is deprecated). Closing clips are rendered per model, so an agent that rendered clips on the old default plays cued lines until you run `callctl agents clips` again, or set `realtime.model: gpt-live-1` to keep them. Twilio and the Live API both carry 8 kHz mu-law, so audio passes through unchanged. callctl keeps the parts the API leaves to the client:
 
 - **The greeting goes first.** The agent is told to open with the greeting as soon as the line connects, so the caller does not say "hello?" into silence. The model may still word it its own way; exact wording needs played audio, which comes with the closing line.
 - **Playback is tracked.** The API has no end-of-speech event, so every chunk of agent audio is followed by a Twilio mark; the mark comes back once the caller has heard it.
@@ -41,7 +41,7 @@ With `engine: direct`, callctl talks to OpenAI's Live API itself (`wss://api.ope
   - **Exact words from a clip:** a line plays from a clip when there is one: the agent's own (`outcome_audio`, `fallback_audio`: WAV or raw PCM16 as `.pcm`/`.raw`, mono, 24 kHz, up to 30 s, inside the agent's folder, checked when the agent loads), else one rendered by `callctl agents clips`. Either plays through the Live API's application-controlled playback. A clip the API does not accept within 2 seconds falls back to a cue.
   - **Cued lines are checked:** without a clip the agent is cued to read the line, and cued once more through commentary if it says nothing or says something else. The trace says `closing spoken` only when the agent's words match the line. A line that never starts is given up after 8 seconds; one that started gets 10.
   - **Wrap-up:** when the agent finishes a turn on a goodbye or a "one moment" and nothing is recorded, the backend is nudged to look again, at most twice per call, and never while a backend response or tool call is under way. A goodbye that still stands 10 seconds later, with nothing recorded and no tool running, ends the call on the `fallback` line, and a caller answering that line does not stop it. The wrap-up waits up to 50 seconds for a tool still running. A "one moment" never ends a call.
-  - **Reasons:** each ending is recorded as a platform hang-up with what happened: `closing spoken`, `closing cued, not read`, `closing never started`, `closing interrupted by the caller`, `closing clip sent, playback unconfirmed`, `agent said goodbye`, `wrap-up: nothing recorded`, or `wrap-up: recorded during the fallback`. The agent is credited with ending a call only when it called `end_call` itself.
+  - **Reasons:** each ending is recorded as a platform hang-up with what happened: `closing spoken`, `closing cued, not read`, `closing never started`, `closing interrupted by the caller`, `closing clip sent, playback unconfirmed`, `agent said goodbye`, `wrap-up: nothing recorded`, or `wrap-up: recorded during the fallback`. In simulated calls these score as `closing`, which counts as the agent's side ending the call; a safety net (the call cap, the silence limit) never does.
   - **Patterns:** `goodbye` and `hold` recognise those lines in a finished turn; a turn ending in a question never counts. The defaults cover common English phrasing. Patterns that match empty text or a plain sentence are rejected. Goodbyes and questions are read from the transcript's punctuation.
 
 ```yaml
