@@ -97,18 +97,24 @@ class CallWatch:
             return
         now = self._clock()
         wrap_at = self.agent.wrap_up_at
+        noted = False
         if wrap_at is not None and not self.wrapped and now - self.started >= wrap_at:
             self.wrapped = True
             logger.info("one minute left, telling the agent")
             await self._send(protocol.thinking_append(WRAP_UP))
             if self.done:  # the call ended while the note went out
                 return
+            noted = True
         if self._closing():
             return
         if self._busy():  # the agent is playing, or a tool or the backend is working
             self.quiet_since = now
             if self.owed:
                 self.owed_since = now
+            return
+        if noted:
+            # One note per look: a nudge, check-in or hang-up due on this tick waits for the
+            # next look, so the agent never gets "one minute left" and "check in" at once.
             return
         if self.owed:
             if now - self.owed_since < STALL_SECS:
