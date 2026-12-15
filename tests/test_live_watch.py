@@ -270,6 +270,21 @@ async def test_a_call_that_ends_while_the_wrap_up_goes_out_sends_nothing_more(tm
     assert rig.said() == [] and rig.ended == []  # nothing after the stop
 
 
+async def test_a_check_in_due_at_the_wrap_up_moment_waits_one_look(tmp_path):
+    # Found by the model test in test_live_watch_model.py: the caller's quiet spell ran out on
+    # the same tick as the wrap-up, and one look sent both notes at once.
+    rig = Rig(agent(tmp_path, max_duration_secs=300, silence_secs=10))
+    for t in range(0, 231, 5):  # a normal conversation up to 230 s
+        await rig.at(t)
+        rig.watch.on_caller_words(owes_reply=False)
+        rig.watch.on_agent_audio()
+    assert rig.said() == [] and rig.ended == []
+    await rig.at(240)  # quiet since 230 s: the check-in falls due on the wrap-up tick
+    assert len(rig.context()) == 1 and rig.said() == []  # the wrap-up alone: one note per look
+    await rig.at(240.25)
+    assert len(rig.said()) == 1  # the check-in, one look later
+
+
 async def test_a_short_cap_gets_no_wrap_up_note(tmp_path):
     rig = Rig(agent(tmp_path, max_duration_secs=120, silence_secs=0))
     rig.watch.on_agent_audio()
