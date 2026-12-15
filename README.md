@@ -58,7 +58,7 @@ flowchart LR
 
 | | |
 |---|---|
-| [Models](docs/models.md) | Gemini Live, OpenAI Live (GPT-Live), or your own speech-to-text, LLM and text-to-speech stack |
+| [Models](docs/models.md) | Gemini Live, OpenAI Live (GPT-Live, with an experimental direct engine built on a production agent's patterns), or your own speech-to-text, LLM and text-to-speech stack |
 | [Phone](docs/phone.md) | Browser calls, Twilio inbound and outbound, hand-off to a person |
 | [Tools](docs/tools.md) | Signed webhooks and MCP servers, every call recorded, and a local scheduling system to book against |
 | [Testing](docs/testing.md) | Simulated callers: a panicked caller, a price shopper, a hard-to-spell name and more, graded in code and by a decision model, with a trace of every call; feature flags to roll out a change side by side |

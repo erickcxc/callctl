@@ -5,12 +5,14 @@ Bring your own keys. Switch an agent between stacks by editing `mode` in its `ag
 | Mode | Providers | Status |
 |---|---|---|
 | `realtime` | Gemini Live | tested |
-| `realtime` | OpenAI Live (GPT-Live) | experimental, not yet proven end to end (see below) |
+| `realtime` | OpenAI Live (GPT-Live) | experimental; the direct engine is built on a production agent's patterns (see below) |
 | `cascaded` | STT: Deepgram, OpenAI. LLM: OpenAI, Gemini. TTS: Cartesia, ElevenLabs, OpenAI | built, not yet tested live |
 
 `uv run callctl providers` shows which providers are ready on your machine, never key values.
 
 ## OpenAI Live without Pipecat (experimental)
+
+This engine is an open-source version of the patterns in a GPT-Live phone agent that runs in production: tools run on a backend model, turns split only when the speaker changes, safety timers watch for a stalled agent and a quiet caller, and code, not the model, owns the hang-up. It is a separate implementation, tested here in simulated calls.
 
 ```yaml
 mode: realtime
@@ -62,4 +64,4 @@ end_call:
 - **Wrap-up.** One minute before `max_duration_secs` (caps over two minutes), the agent gets the one-minute note as silent context, so it never talks over the caller. The agent's instructions say both notes are coming. A direct agent run in the browser (`callctl agents talk`) runs on Pipecat, which cannot deliver mid-call notes, so it keeps the default engine's no-note rules.
 - While a code-owned closing is in progress, the stall and silence timers stand down; the closing owns the end. Every nudge and check-in is written to the call record.
 
-Not built yet on this path: a transfer when the Live session drops mid-call, and exact lines picked by the caller's language. Until those land and a paid proof run passes, use Gemini Live for anything that books. On the default engine, `openai-live` runs no tools: GPT-Live hands tool use to a backend model, and callctl's Pipecat path configures none.
+Not built yet on this path: a transfer when the Live session drops mid-call, and exact lines picked by the caller's language. Until those land and the full scenario set passes on this path, use Gemini Live for anything that books. On the default engine, `openai-live` runs no tools: GPT-Live hands tool use to a backend model, and callctl's Pipecat path configures none.
