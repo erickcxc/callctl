@@ -10,6 +10,15 @@ Most voice agents ship after a few calls by hand. callctl calls them the hard wa
 
 Open source. Built on [Pipecat](https://github.com/pipecat-ai/pipecat). Runs from your terminal.
 
+<picture>
+  <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/assets/hero-phone-dark.svg">
+  <source media="(max-width: 600px)" srcset="docs/assets/hero-phone-light.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/hero-banner-dark.svg">
+  <img alt="Animated terminal: the example callctl calls trace from the test suite. book_appointment failed with HTTP 409 window_full, the agent still told the caller &quot;You're all set for nine&quot;, and the trace points at the first failure." src="docs/assets/hero-banner-light.svg" width="100%">
+</picture>
+
+<sub>The example trace from the test suite (<code>tests/test_trace.py</code>): a booking that failed while the agent told the caller it worked. See <a href="docs/testing.md#reading-a-bad-call">Reading a bad call</a>.</sub>
+
 ## What the tests catch
 
 Found while building the example agents. Each one would have reached a real caller.
@@ -26,6 +35,8 @@ Found while building the example agents. Each one would have reached a real call
 **A demo proves the happy path. Tests find the rest.**
 
 ## Try it
+
+Needs [uv](https://docs.astral.sh/uv/) and a Gemini API key.
 
 ```bash
 uv sync && cp .env.example .env        # add GEMINI_API_KEY
